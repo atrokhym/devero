@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import json
 import os
 import sys
@@ -8,7 +9,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from playwright.sync_api import Error as PlaywrightError, sync_playwright
-from devero_form_opening import wait_for_form_inputs, wait_for_opened_form_tab
+from devero_form_opening import iter_chart_episodes, wait_for_form_inputs, wait_for_opened_form_tab
 from verifier.verify_oasis import wait_for_page_extraction_ready
 
 # Reconfigure stdout to handle UTF-8 cleanly on Windows console
@@ -24,6 +25,8 @@ DEVERO_PASSWORD = os.getenv("DEVERO_PASSWORD", "").strip()
 DEVERO_HEADLESS = os.getenv("DEVERO_HEADLESS", "false").lower() in ("true", "1", "yes")
 DEFAULT_CDP_URL = os.getenv("DEVERO_CDP_URL", "http://127.0.0.1:9222").strip()
 SOURCE_DOC_TYPE = "Skilled Nurse Visit Note"
+TARGET_BILLING_CODE_VALUE = "SNVT"
+TARGET_BILLING_CODE_LABEL = "SNVT - SN Visit"
 
 PROFILE_DIR = os.path.join(os.path.expanduser("~"), ".devero_copier_profile")
 
@@ -113,7 +116,175 @@ JS_EXTRACT_FIELDS = """
                         index: index
                     };
                 }
-            } else if (tag === 'cmwf-text-display' || tag === 'cmwf-cop') {
+            } else if (tag === 'cmwf-integrated-action') {
+                const actionId = (el.id || '').trim();
+                const title = (el.innerText || el.textContent || '').trim();
+                const transientSurfaceSelector = [
+                    '#formFramePopup', '#insertToTemplatePopup', '#templateView',
+                    '[id*="templateView"]', '[ng-if*="showTemplatePopup"]',
+                    '.popup-modal', '.modal', '[role="dialog"]', '.sweet-alert'
+                ].join(',');
+                if (el.closest(transientSurfaceSelector)) return;
+                const actionTitleKey = cleanKey(title);
+                const actionChromeKeys = new Set([
+                    'clear', 'select', 'add', 'delete', 'remove', 'edit',
+                    'cancel', 'close', 'update', 'none', 'norecordsfound'
+                ]);
+                if (actionChromeKeys.has(actionTitleKey)) return;
+                const identity = (actionId + ' ' + title).toLowerCase();
+                const actionStem = value => String(value || '')
+                    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+                    .replace(/(?:_?summary_?of_?problems)?_?request$/i, '')
+                    .replace(/_?action(?:_\\d+)?$/i, '')
+                    .replace(/_?(?:link|button)$/i, '')
+                    .replace(/[^a-z0-9]+/gi, '_')
+                    .replace(/^_+|_+$/g, '')
+                    .toLowerCase();
+                if (actionStem(actionId) === 'm_details') return;
+                if (actionStem(actionId) === 'update_diagnosis' || cleanKey(title) === 'updatediagnosis') return;
+                let section = actionStem(actionId) || actionStem(title) || ('linked_action_' + index);
+                const requestId = actionId.replace(/[^a-z0-9]/gi, '').toLowerCase();
+                const isInterventionsGoalsRequest = [
+                    'interventionsgoalsrequest',
+                    'otherinterventionsgoalsrequest',
+                    'combinedinterventionsgoalsrequest'
+                ].includes(requestId);
+                const isSubsystemProblemsRequest = /summary_?of_?problems_?request$/i.test(actionId);
+                if (isInterventionsGoalsRequest ||
+                    (!isSubsystemProblemsRequest && /intervention/.test(identity) && /goal/.test(identity))) {
+                    section = 'interventions_goals';
+                }
+                if (section) {
+                    const container = el.closest('cmwf-section') || el.parentElement;
+                    const meaningfulText = node => {
+                        const titleKey = cleanKey(title);
+                        return String(node?.innerText || node?.textContent || '')
+                            .split(/[\\n\\r]+/)
+                            .map(line => line.replace(/\\s+/g, ' ').trim())
+                            .filter(line => {
+                                const key = cleanKey(line);
+                                if (!key || key === titleKey || actionChromeKeys.has(key)) return false;
+                                const suffix = titleKey && key.startsWith(titleKey) ? key.slice(titleKey.length) : '';
+                                const prefix = titleKey && key.endsWith(titleKey) ? key.slice(0, -titleKey.length) : '';
+                                return !actionChromeKeys.has(suffix) && !actionChromeKeys.has(prefix);
+                            })
+                            .join('\\n');
+                    };
+                    const committedDisplayText = node => {
+                        if (node.tagName?.toLowerCase() !== 'cmwf-cop') {
+                            return meaningfulText(node);
+                        }
+                        return Array.from(node.querySelectorAll('.cop-items .copElement, .copElement'))
+                            .map(meaningfulText).filter(Boolean).join('\\n');
+                    };
+                    const allDisplays = container ? Array.from(container.querySelectorAll(
+                        'cmwf-text-display, cmwf-cop, [data-linked-display], [data-action-output]'
+                    )).filter(node =>
+                        !/(?:^|_)module_items$/i.test(node.id || '') &&
+                        !node.closest(transientSurfaceSelector)
+                    ) : [];
+                    const compactSection = section.replace(/[^a-z0-9]/g, '');
+                    let displays = allDisplays.filter(node => {
+                        const displayIdentity = [
+                            node.id,
+                            node.getAttribute('ng-model'),
+                            node.getAttribute('data-field-id'),
+                            node.getAttribute('data-linked-display'),
+                            node.getAttribute('data-action-output')
+                        ].filter(Boolean).join(' ').replace(/[^a-z0-9]/gi, '').toLowerCase();
+                        if (compactSection === 'interventionsgoals' &&
+                            displayIdentity.includes('combineddescription')) {
+                            return true;
+                        }
+                        return compactSection.length >= 4 && displayIdentity.includes(compactSection);
+                    });
+                    const siblingActions = container ? Array.from(container.querySelectorAll('cmwf-integrated-action')) : [];
+                    if (!displays.length && siblingActions.length === 1) {
+                        displays = allDisplays;
+                    } else if (!displays.length && allDisplays.length) {
+                        const ordered = Array.from(container.querySelectorAll(
+                            'cmwf-integrated-action, cmwf-text-display, cmwf-cop, [data-linked-display], [data-action-output]'
+                        ));
+                        displays = allDisplays.filter(node => {
+                            const nodePosition = ordered.indexOf(node);
+                            let nearest = null;
+                            let distance = Number.POSITIVE_INFINITY;
+                            for (const action of siblingActions) {
+                                const candidateDistance = Math.abs(ordered.indexOf(action) - nodePosition);
+                                if (candidateDistance < distance) {
+                                    nearest = action;
+                                    distance = candidateDistance;
+                                }
+                            }
+                            return nearest === el;
+                        });
+                    }
+                    const payloads = displays.map(committedDisplayText).filter(Boolean);
+                    const val = payloads.join('\\n\\n');
+                    keys.push('linked_section_' + section);
+                    item = {
+                        kind: 'integrated',
+                        section: section,
+                        action_id: actionId,
+                        action_stem: actionStem(actionId),
+                        title: title || section,
+                        items: payloads,
+                        value: val,
+                        keys: keys,
+                        index: index
+                    };
+                }
+            } else if (tag === 'cmwf-cop') {
+                if (el.closest(
+                    '#formFramePopup, #insertToTemplatePopup, #templateView, ' +
+                    '[id*="templateView"], [ng-if*="showTemplatePopup"], ' +
+                    '.popup-modal, .modal, [role="dialog"], .sweet-alert'
+                )) return;
+                const titleEl = el.querySelector('.cop-title[data-section], .cop-title');
+                const section = (titleEl && titleEl.getAttribute('data-section')) || el.id || '';
+                const title = ((titleEl && (titleEl.innerText || titleEl.textContent)) ||
+                               (titleEl && titleEl.getAttribute('data-cop-title-go-composite')) || '').trim();
+                if (!titleEl || [
+                    'clear', 'select', 'add', 'delete', 'remove', 'edit',
+                    'cancel', 'close', 'update', 'none'
+                ].includes(cleanKey(title))) return;
+                let items = Array.from(el.querySelectorAll('.cop-items .copElement, .copElement'))
+                    .map(node => (node.innerText || node.textContent || '').trim())
+                    .filter(text => text && ![
+                        'clear', 'select', 'add', 'delete', 'remove', 'edit',
+                        'cancel', 'close', 'update', 'none'
+                    ].includes(cleanKey(text)));
+                if (!items.length && el.querySelector('.cop-items')) {
+                    items = (el.querySelector('.cop-items').innerText || '').split(/[\\n\\r]+/).map(s => s.trim()).filter(Boolean);
+                }
+                const splitByDate = (text) => String(text || '')
+                    .split(/(?:Start Effective Date|Discontinued Date)\\s*:?\\s*\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}/i)
+                    .map(s => s.replace(/^\\s*(ADVANCE DIRECTIVES|SAFETY MEASURES|ELIGIBILITY|GOALS|INTERVENTIONS)\\s*:?\\s*/i, '').trim())
+                    .filter(s => s.length >= 2);
+                const expanded = [];
+                for (const chunk of (items.length ? items : [(el.innerText || '').trim()])) {
+                    const parts = splitByDate(chunk);
+                    if (parts.length > 1 || (parts.length === 1 && parts[0] !== chunk)) {
+                        expanded.push.apply(expanded, parts);
+                    } else if (chunk) {
+                        expanded.push(chunk);
+                    }
+                }
+                items = expanded;
+                const val = items.join('\\n\\n') || (el.innerText || '').trim();
+                if (section) {
+                    keys.push(`cop_section_${section}`);
+                }
+                item = {
+                    kind: 'composite',
+                    section: section,
+                    title: title || section,
+                    items: items.length ? items : (val ? [val] : []),
+                    value: val,
+                    keys: keys,
+                    index: index
+                };
+            } else if (tag === 'cmwf-text-display') {
                 const val = (el.innerText || el.textContent || '').trim();
                 if (val) {
                     item = {
@@ -160,14 +331,102 @@ JS_EXTRACT_FIELDS = """
             }
         });
 
-        doc.querySelectorAll('.timeDropdown').forEach(el => {
-            const label = (el.parentElement.querySelector('label')?.innerText || '').trim().toLowerCase();
-            const key = label === 'time in:' ? 'TimeIn' : label === 'time out:' ? 'TimeOut' : null;
-            const value = (el.querySelector('input')?.value || el.querySelector('.print-text')?.innerText || '').trim();
-            if (key && value && !['(Unspecified)', '(Select)'].includes(value)) {
+        function normalizeVisitTimeLabel(text) {
+            const clean = String(text || '').replace(/\\s+/g, ' ').trim().toLowerCase().replace(/:+$/, '').trim();
+            if (clean === 'time in') return 'TimeIn';
+            if (clean === 'time out') return 'TimeOut';
+            return null;
+        }
+
+        function isValidVisitTimeValue(value) {
+            const v = String(value || '').trim();
+            if (!v || ['(unspecified)', '(select)'].includes(v.toLowerCase())) return false;
+            return /^\\d{1,2}:\\d{2}(?:\\s*(?:am|pm))?$/i.test(v);
+        }
+
+        function resolveTimeDropdownKey(el) {
+            const picker = el.matches('[time-picker]') ? el : el.querySelector('[time-picker]');
+            const model = picker ? (picker.getAttribute('output-model') || '') : '';
+            if (/timein/i.test(model)) return 'TimeIn';
+            if (/timeout/i.test(model)) return 'TimeOut';
+
+            let prev = el.previousElementSibling;
+            while (prev) {
+                if (prev.classList && prev.classList.contains('timeDropdown')) break;
+                const directKey = normalizeVisitTimeLabel(prev.innerText || prev.textContent);
+                if (directKey) return directKey;
+                const labels = prev.querySelectorAll ? Array.from(prev.querySelectorAll('label')) : [];
+                for (let i = labels.length - 1; i >= 0; i--) {
+                    const nestedKey = normalizeVisitTimeLabel(labels[i].innerText || labels[i].textContent);
+                    if (nestedKey) return nestedKey;
+                }
+                prev = prev.previousElementSibling;
+            }
+
+            const parent = el.parentElement;
+            if (parent && parent.querySelectorAll('.timeDropdown').length === 1) {
+                for (const lbl of parent.querySelectorAll('label')) {
+                    const parentKey = normalizeVisitTimeLabel(lbl.innerText || lbl.textContent);
+                    if (parentKey) return parentKey;
+                }
+            }
+            return null;
+        }
+
+        function extractTimeDropdownValue(el) {
+            const inp = el.querySelector('input');
+            if (inp && isValidVisitTimeValue(inp.value)) return inp.value.trim();
+            const printEl = el.querySelector('.print-text, .f-bold');
+            if (printEl && isValidVisitTimeValue(printEl.innerText || printEl.textContent)) {
+                return (printEl.innerText || printEl.textContent).trim();
+            }
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll('ul, li, script, style').forEach(n => n.remove());
+            const text = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (isValidVisitTimeValue(text)) return text;
+            return '';
+        }
+
+        doc.querySelectorAll('.timeDropdown, [time-picker]').forEach(el => {
+            if (el.matches('[time-picker]') && el.closest('.timeDropdown')) return;
+            const key = resolveTimeDropdownKey(el);
+            const value = extractTimeDropdownValue(el);
+            if (key && value) {
                 fields[key] = {kind: 'text', value};
             }
         });
+
+        // Completed/read-only notes may render Time In / Time Out without .timeDropdown.
+        if (!fields.TimeIn || !fields.TimeOut) {
+            doc.querySelectorAll('label').forEach(lbl => {
+                const key = normalizeVisitTimeLabel(lbl.innerText || lbl.textContent);
+                if (!key || fields[key]) return;
+                const sibling = lbl.nextElementSibling || (lbl.parentElement ? lbl.parentElement.nextElementSibling : null);
+                if (sibling) {
+                    const clone = sibling.cloneNode(true);
+                    clone.querySelectorAll('ul, li, script, style').forEach(n => n.remove());
+                    const candidate = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (isValidVisitTimeValue(candidate)) {
+                        fields[key] = {kind: 'text', value: candidate};
+                    }
+                }
+            });
+        }
+        if (!fields.TimeIn || !fields.TimeOut) {
+            const bodyText = (doc.body && (doc.body.innerText || doc.body.textContent)) || '';
+            if (!fields.TimeIn) {
+                const mIn = bodyText.match(/\\bTime\\s*In\\s*:[ \\t\\u00a0]*(\\d{1,2}:\\d{2}(?:[ \\t\\u00a0]*(?:AM|PM))?)\\b/i);
+                if (mIn && isValidVisitTimeValue(mIn[1])) {
+                    fields.TimeIn = {kind: 'text', value: mIn[1].replace(/\\s+/g, ' ').trim()};
+                }
+            }
+            if (!fields.TimeOut) {
+                const mOut = bodyText.match(/\\bTime\\s*Out\\s*:[ \\t\\u00a0]*(\\d{1,2}:\\d{2}(?:[ \\t\\u00a0]*(?:AM|PM))?)\\b/i);
+                if (mOut && isValidVisitTimeValue(mOut[1])) {
+                    fields.TimeOut = {kind: 'text', value: mOut[1].replace(/\\s+/g, ' ').trim()};
+                }
+            }
+        }
 
         const editables = doc.querySelectorAll('[contenteditable="true"]');
         editables.forEach((el, index) => {
@@ -312,7 +571,18 @@ JS_INJECT_FIELDS = """
         const elements = doc.querySelectorAll(selectors);
 
         elements.forEach((el, index) => {
-            if (el.closest('.timeDropdown')) return;  // Native visit-time selection below.
+            if (el.closest('.timeDropdown') || el.closest('[time-picker]')) return;  // Native visit-time selection below.
+            if (el.name === 'BillingCode' || el.id === 'BillingCode') return;  // Native BillingCode selection below.
+            // Linked/composite outputs are read-only projections of selections
+            // committed via Devero's Care Plan modal. Writing their DOM text
+            // directly creates false positives and never saves to the server.
+            const linkedOutputOwner = el.closest ? el.closest(
+                'cmwf-text-display, cmwf-cop, cmwf-integrated-action'
+            ) : null;
+            if (linkedOutputOwner) {
+                stats.skipped++;
+                return;
+            }
             // RULE: Do NOT rewrite if target field already has data!
             if (hasValue(el)) {
                 stats.skipped++;
@@ -431,14 +701,6 @@ JS_INJECT_FIELDS = """
                         syncAngularScope(el, doc, finalVal, candidateKeys);
                         stats.updated++;
                     }
-                } else if (tag === 'cmwf-text-display' || tag === 'cmwf-cop') {
-                    const finalVal = matchedItem.value || '';
-                    if (finalVal) {
-                        el.innerText = finalVal;
-                        triggerEvents(el, doc);
-                        syncAngularScope(el, doc, finalVal, candidateKeys);
-                        stats.updated++;
-                    }
                 } else {
                     const finalVal = formatTimeValue(matchedItem.value, type);
                     if (finalVal) {
@@ -455,6 +717,7 @@ JS_INJECT_FIELDS = """
 
         const editables = doc.querySelectorAll('[contenteditable="true"]');
         editables.forEach((el, index) => {
+            if (el.closest && el.closest('cmwf-text-display, cmwf-cop, cmwf-integrated-action')) return;
             if (el.innerHTML && el.innerHTML.trim() !== '') return;
             const key = el.id || el.getAttribute('ng-model') || (`editable_${index}`);
             if (key in fieldMap && fieldMap[key].kind === 'contenteditable') {
@@ -799,9 +1062,25 @@ def extract_all_pages_source(page):
     while True:
         wait_for_form_inputs(page, min_inputs=5)
         print(f"--> Extracting Source Note Page {page_num}...")
-        page_fields = page.evaluate(JS_EXTRACT_FIELDS)
-        if page_fields:
-            all_extracted.update(page_fields)
+        frames = getattr(page, "frames", None) or [page]
+        for frame in frames:
+            try:
+                page_fields = frame.evaluate(JS_EXTRACT_FIELDS)
+            except Exception:
+                continue
+            if not page_fields:
+                continue
+            for key, value in page_fields.items():
+                existing = all_extracted.get(key)
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("kind") in {"composite", "integrated"}
+                    and isinstance(value, dict)
+                    and value.get("kind") in {"composite", "integrated"}
+                    and len(str(existing.get("value") or "")) > len(str(value.get("value") or ""))
+                ):
+                    continue
+                all_extracted[key] = value
             print(f"    [Page {page_num}] Harvested {len(page_fields)} items.")
 
         try:
@@ -903,193 +1182,46 @@ def handle_warning_popups(page):
         except Exception:
             break
 
-def inject_composite_linked_forms(page):
+def inject_composite_linked_forms(page, extracted_fields=None, linked_state=None):
+    """Discover and populate linked/composite sections via the shared target-first engine.
+
+    Delegates to devero_copier_oasis.inject_composite_linked_forms so Visit Notes
+    get the same reliable modal polling, trusted Playwright clicks, mutually
+    exclusive outer/template accordion handling, ui-grid pinned checkbox support,
+    medication matching, combinedDescription support, and post-commit verification.
     """
-    On target note Page 2 (or any page containing composite sections):
-    For each composite section ('eligibility', 'interventions', 'goals', 'discharge planning'):
-    1. Locate and click section link on page 2.
-    2. Wait for #formFramePopup modal to open.
-    3. Expand category accordions and check all item row checkboxes.
-    4. Click 'Insert to form' button in modal.
-    5. Watch for and auto-confirm any warning popups ('FACE TO FACE ENCOUNTER', 'OK').
-    6. Click 'Update' button in modal / call carePlanModuleController.updateModuleItems and close modal cleanly.
-    """
-    sections = ['eligibility', 'interventions', 'goals', 'discharge planning']
-    for sec in sections:
-        try:
-            print(f"--> Auto-populating composite linked section: {sec.upper()}...")
-            # Step 1: Scroll into view & click section link (handles cmwf-integrated-action elements)
-            clicked = page.evaluate("""(secName) => {
-                const secLower = secName.toLowerCase();
-                const els = document.querySelectorAll('cmwf-integrated-action, .cmwf-integrated-action, a, button, span, .link, [onclick], [ng-click]');
-                for (let el of els) {
-                    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                    const secAttr = (el.getAttribute('data-section') || '').toLowerCase();
-                    const idAttr = (el.id || '').toLowerCase();
-                    if (txt === secLower || secAttr === secLower || idAttr.includes(secLower)) {
-                        try {
-                            el.scrollIntoView({ block: 'center', inline: 'center' });
-                        } catch(e){}
-                        const targetEl = el.querySelector('span') || el;
-                        targetEl.click();
-                        targetEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                        return true;
-                    }
-                }
-                return false;
-            }""", sec)
+    if not extracted_fields:
+        return linked_state or {}
+    from devero_copier_oasis import (
+        inject_composite_linked_forms as _shared_inject_composite_linked_forms,
+    )
 
-            if not clicked:
-                continue
+    return _shared_inject_composite_linked_forms(
+        page, extracted_fields, linked_state=linked_state
+    )
 
-            page.wait_for_timeout(3000)
-            handle_warning_popups(page)
 
-            # Step 2: Expand accordions, check checkboxes, AND sync Angular scope properties
-            page.evaluate("""() => {
-                const modal = document.querySelector('#formFramePopup') || document.querySelector('.popup-modal.in');
-                if (!modal) return;
+def _has_source_linked_fields(extracted_fields):
+    if not isinstance(extracted_fields, dict):
+        return False
+    for key, value in extracted_fields.items():
+        if not isinstance(value, dict):
+            continue
+        if value.get("kind") in {"composite", "integrated"}:
+            return True
+        norm_key = re.sub(r"[^a-z0-9]+", "", str(key).lower())
+        if norm_key in {"cpinterventions", "cpgoals"}:
+            return True
+    return False
 
-                // Expand accordions
-                const accordions = modal.querySelectorAll('.accordion-toggle, [ng-click*="isOpen"], .panel-heading');
-                accordions.forEach(acc => {
-                    if (acc.querySelector('.fa-chevron-right, .fa-angle-right, .fa-caret-right') || !acc.nextElementSibling || acc.nextElementSibling.offsetHeight === 0) {
-                        try { acc.click(); } catch(e){}
-                    }
-                });
 
-                // Click 'Select Active' if present
-                const selBtns = Array.from(modal.querySelectorAll('button, a, .btn')).filter(b => {
-                    const txt = (b.innerText || b.value || '').trim().toLowerCase();
-                    return txt === 'select active' || (b.getAttribute('ng-click') || '').includes('selectActiveItems');
-                });
-                selBtns.forEach(btn => btn.click());
-
-                // Select ONLY the first checkbox per category block/panel to avoid 3-time item repetitions
-                const panels = modal.querySelectorAll('.panel, .accordion-group, [class*="category"], table');
-                let checkedCount = 0;
-
-                if (panels.length > 0) {
-                    panels.forEach(p => {
-                        const cbs = p.querySelectorAll('input[type="checkbox"]');
-                        let alreadyChecked = false;
-                        cbs.forEach(cb => { if (cb.checked) alreadyChecked = true; });
-
-                        if (!alreadyChecked && cbs.length > 0) {
-                            const firstCb = cbs[0];
-                            firstCb.checked = true;
-                            try {
-                                const s = angular.element(firstCb).scope();
-                                if (s) {
-                                    for (let k in s) {
-                                        if (s[k] && typeof s[k] === 'object') {
-                                            if ('selected' in s[k]) s[k].selected = true;
-                                            if ('isChecked' in s[k]) s[k].isChecked = true;
-                                        }
-                                    }
-                                }
-                            } catch(e){}
-                            firstCb.dispatchEvent(new Event('click', { bubbles: true }));
-                            firstCb.dispatchEvent(new Event('change', { bubbles: true }));
-                            checkedCount++;
-                        }
-                    });
-                }
-
-                // Fallback: If 0 checkboxes were checked, check ONLY the first visible checkbox in modal
-                if (checkedCount === 0) {
-                    const cbs = modal.querySelectorAll('input[type="checkbox"]');
-                    for (let cb of cbs) {
-                        if (cb.offsetWidth > 0 || cb.offsetHeight > 0) {
-                            cb.checked = true;
-                            try {
-                                const s = angular.element(cb).scope();
-                                if (s) {
-                                    for (let k in s) {
-                                        if (s[k] && typeof s[k] === 'object') {
-                                            if ('selected' in s[k]) s[k].selected = true;
-                                            if ('isChecked' in s[k]) s[k].isChecked = true;
-                                        }
-                                    }
-                                }
-                            } catch(e){}
-                            cb.dispatchEvent(new Event('click', { bubbles: true }));
-                            cb.dispatchEvent(new Event('change', { bubbles: true }));
-                            break;
-                        }
-                    }
-                }
-
-                // Trigger Angular Digest
-                try {
-                    const modalScope = angular.element(modal).scope();
-                    if (modalScope && !modalScope.$$phase && modalScope.$root && !modalScope.$root.$$phase) {
-                        modalScope.$root.$apply();
-                    }
-                } catch(e){}
-            }""")
-            page.wait_for_timeout(2000)
-
-            # Step 3: Click 'Insert to form' button explicitly
-            try:
-                insert_loc = page.locator('#formFramePopup button:has-text("Insert to form"), .confirm-btn-ok').first
-                if insert_loc.is_visible(timeout=3000):
-                    insert_loc.click(force=True)
-                else:
-                    page.evaluate("""() => {
-                        const modal = document.querySelector('#formFramePopup') || document.querySelector('.popup-modal.in');
-                        if (!modal) return;
-                        const btns = Array.from(modal.querySelectorAll('button, a, input[type="button"], .btn'));
-                        const insertBtn = btns.find(b => (b.innerText || b.value || '').trim().toLowerCase() === 'insert to form');
-                        if (insertBtn) insertBtn.click();
-                    }""")
-            except Exception:
-                page.evaluate("""() => {
-                    const modal = document.querySelector('#formFramePopup') || document.querySelector('.popup-modal.in');
-                    if (!modal) return;
-                    const btns = Array.from(modal.querySelectorAll('button, a, input[type="button"], .btn'));
-                    const insertBtn = btns.find(b => (b.innerText || b.value || '').trim().toLowerCase() === 'insert to form');
-                    if (insertBtn) insertBtn.click();
-                }""")
-
-            page.wait_for_timeout(2500)
-
-            # Step 4: Handle Warning Popup (e.g. FACE TO FACE ENCOUNTER) by clicking OK
-            handle_warning_popups(page)
-
-            # Step 5: If modal is still open, click Update and close modal cleanly
-            page.evaluate("""() => {
-                const modal = document.querySelector('#formFramePopup') || document.querySelector('.popup-modal.in');
-                if (!modal || modal.offsetWidth === 0 || modal.offsetHeight === 0) return;
-
-                // Invoke Angular controller updateModuleItems
-                try {
-                    const scope = angular.element(modal).scope();
-                    if (scope && scope.carePlanModuleController) {
-                        scope.carePlanModuleController.updateModuleItems(null, false);
-                    }
-                    if (scope && scope.popupController && scope.popupController.close) {
-                        scope.popupController.close();
-                    }
-                } catch(e){}
-
-                const updateBtn = Array.from(modal.querySelectorAll('button, a, input[type="button"]')).find(b => {
-                    const txt = (b.innerText || b.value || '').trim().toLowerCase();
-                    return txt === 'update' || txt === 'save';
-                });
-                if (updateBtn) {
-                    try { updateBtn.click(); } catch(e){}
-                }
-
-                const closeBtn = modal.querySelector('button.close, .close, [ng-click*="close"]');
-                if (closeBtn) {
-                    try { closeBtn.click(); } catch(e){}
-                }
-            }""")
-            page.wait_for_timeout(2000)
-            handle_warning_popups(page)
-        except Exception as e:
-            print(f"--> Composite section {sec} notice: {e}")
+def _invoke_composite_linked_forms(page, extracted_fields, linked_state):
+    params = inspect.signature(inject_composite_linked_forms).parameters
+    if len(params) >= 3:
+        return inject_composite_linked_forms(page, extracted_fields, linked_state)
+    if len(params) == 2:
+        return inject_composite_linked_forms(page, extracted_fields)
+    return inject_composite_linked_forms(page)
 
 def parse_date_safe(date_str):
     """
@@ -1334,7 +1466,7 @@ def open_note_by_ui_click(context, active_page, base_url, patient_name="", doc_t
     Strictly matches data rows by:
     1. Document Type (e.g. 'OASIS-E2 Nurse Resumption of Care')
     2. Target Note Date (e.g. '08/11/2026')
-    3. Caregiver MUST match tasks.jsonl (e.g. 'Example, Clinician')
+    3. Caregiver MUST match tasks.jsonl (e.g. 'Example Caregiver')
     4. Status MUST match: 'Pending'
 
     Source Note (is_target=False):
@@ -1439,23 +1571,18 @@ def open_note_by_ui_click(context, active_page, base_url, patient_name="", doc_t
     # Attempt 1: Search in currently visible episode
     clicked = active_page.evaluate(find_and_click_row_js, search_args)
 
-    # Attempt 2: If not found, expand all collapsed episodes on Patient Chart and retry
+    # Search each episode before another accordion can close it.
     if not clicked:
-        print(f"--> Note link for date '{note_date}' not found in default episode. Expanding all collapsed episodes on Patient Chart...")
-        active_page.evaluate("""() => {
-            const elements = Array.from(document.querySelectorAll('tr, div, td, th, a, span, button, [data-toggle="collapse"]'));
-            for (let el of elements) {
-                const txt = (el.innerText || el.textContent || '').trim();
-                if (txt.includes('Episode #') && el.children.length < 6) {
-                    try {
-                        el.scrollIntoView({ block: 'center' });
-                        el.click();
-                    } catch(e){}
-                }
-            }
-        }""")
-        active_page.wait_for_timeout(2500)
-        clicked = active_page.evaluate(find_and_click_row_js, search_args)
+        print(f"--> Note link for date '{note_date}' not found in default episode. Searching each episode's Clinical Notes...")
+        for _ in iter_chart_episodes(active_page):
+            clicked = active_page.evaluate(find_and_click_row_js, search_args)
+            if not clicked and not is_target and note_date and caregiver:
+                clicked = active_page.evaluate(find_and_click_row_js, {**search_args, 'caregiver': ''})
+                if clicked:
+                    search_args['caregiver'] = ''
+                    print(f"--> Source note for '{note_date}' found with a different caregiver.")
+            if clicked:
+                break
 
     # A dated source may have been completed by a different caregiver.
     if not clicked and not is_target and note_date and caregiver:
@@ -1617,6 +1744,100 @@ def _save_target_note(page):
             pass  # The note may have closed during Save.
 
 
+def _normalize_billing_text(text):
+    collapsed = re.sub(r"\s+", " ", str(text or "")).strip()
+    return re.sub(r"\s*-\s*", " - ", collapsed).lower()
+
+
+def _set_billing_code(
+    page,
+    target_label=TARGET_BILLING_CODE_LABEL,
+    target_code=TARGET_BILLING_CODE_VALUE,
+    *,
+    require_present=True,
+):
+    """Always select the target Billing Code dropdown option (e.g. SNVT - SN Visit)."""
+    expected_label = _normalize_billing_text(target_label)
+    expected_code = str(target_code or "").strip().lower()
+    if not expected_code and expected_label:
+        expected_code = expected_label.split(" - ", 1)[0].strip()
+
+    updated = 0
+    found = False
+    selector = (
+        'select[name="BillingCode"]:visible, '
+        'select#BillingCode:visible, '
+        'select[ng-model*="BillingCode"]:visible'
+    )
+    for frame in page.frames:
+        select = frame.locator(selector).first
+        if not select.count():
+            continue
+        found = True
+        options = select.evaluate("""el => Array.from(el.options).map((opt, index) => ({
+            index,
+            value: opt.value,
+            text: (opt.textContent || opt.label || '').trim(),
+            disabled: !!opt.disabled,
+            selected: opt.index === el.selectedIndex
+        }))""")
+
+        matched = None
+        for opt in options:
+            if opt["disabled"]:
+                continue
+            if expected_label and _normalize_billing_text(opt["text"]) == expected_label:
+                matched = opt
+                break
+        if matched is None and expected_code:
+            for opt in options:
+                if opt["disabled"]:
+                    continue
+                raw_val = str(opt["value"] or "").strip().lower()
+                stripped_val = raw_val.split(":", 1)[-1].strip() if ":" in raw_val else raw_val
+                if raw_val == expected_code or stripped_val == expected_code:
+                    matched = opt
+                    break
+
+        if matched is None:
+            raise RuntimeError(
+                f"Billing Code option '{target_label}' was not found; stopping before Save."
+            )
+
+        if matched["selected"]:
+            valid = select.evaluate("""el => {
+                const model = window.angular && angular.element(el).controller('ngModel');
+                return !model || model.$valid !== false;
+            }""")
+            if not valid:
+                raise RuntimeError(
+                    f"Devero did not accept Billing Code '{target_label}'; stopping before Save."
+                )
+            continue
+
+        select.select_option(index=matched["index"])
+        select.press("Tab")
+        accepted = select.evaluate("""(el, expected) => {
+            const opt = el.options[el.selectedIndex];
+            const model = window.angular && angular.element(el).controller('ngModel');
+            const valid = !model || model.$valid !== false;
+            const viewOk = !model || typeof model.$viewValue !== 'string'
+                || (model.$viewValue.trim() !== '' && model.$viewValue.trim() !== '?');
+            return !!opt && el.selectedIndex === expected.index
+                && el.value === expected.value && valid && viewOk;
+        }""", {"index": matched["index"], "value": matched["value"]})
+        if not accepted:
+            raise RuntimeError(
+                f"Devero did not accept Billing Code '{target_label}'; stopping before Save."
+            )
+        print(f"--> [Billing Code] Selected '{matched['text'] or target_label}'.")
+        updated += 1
+
+    if require_present and not found:
+        raise RuntimeError("Target BillingCode dropdown was not found; stopping before Save.")
+    return updated
+
+
 def _canonical_visit_time(value):
     for fmt in ("%I:%M %p", "%I:%M%p", "%H:%M"):
         try:
@@ -1626,8 +1847,51 @@ def _canonical_visit_time(value):
     raise RuntimeError("Source visit time has an invalid format; stopping before Save.")
 
 
+def _find_visit_time_picker(frame, name):
+    """Locate the visible time-picker container for TimeIn or TimeOut."""
+    for selector in (
+        f'[time-picker][output-model*="timeObj"][output-model*="{name}"]:has(input[ng-model="outputModel.label"]:visible)',
+        f'[time-picker][output-model*="{name}"]:has(input[ng-model="outputModel.label"]:visible)',
+        f'[time-picker][output-model*="timeObj"][output-model*="{name}"]:visible',
+    ):
+        picker = frame.locator(selector).first
+        if picker.count():
+            return picker
+
+    expected_label = "Time In" if name == "TimeIn" else "Time Out"
+    idx = frame.evaluate("""(expectedLabel) => {
+        const norm = s => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase().replace(/:+$/, '').trim();
+        const target = norm(expectedLabel);
+        const visible = el => !!el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
+        const nodes = Array.from(document.querySelectorAll('.timeDropdown'));
+        for (let i = 0; i < nodes.length; i++) {
+            const el = nodes[i];
+            const inp = el.querySelector('input[ng-model="outputModel.label"], input');
+            if (!inp || !visible(inp)) continue;
+            let matched = false;
+            let prev = el.previousElementSibling;
+            while (prev) {
+                if (prev.classList && prev.classList.contains('timeDropdown')) break;
+                if (norm(prev.innerText || prev.textContent) === target) { matched = true; break; }
+                const labels = prev.querySelectorAll ? Array.from(prev.querySelectorAll('label')) : [];
+                if (labels.some(l => norm(l.innerText || l.textContent) === target)) { matched = true; break; }
+                prev = prev.previousElementSibling;
+            }
+            if (!matched && el.parentElement && el.parentElement.querySelectorAll('.timeDropdown').length === 1) {
+                const labels = Array.from(el.parentElement.querySelectorAll('label'));
+                if (labels.some(l => norm(l.innerText || l.textContent) === target)) matched = true;
+            }
+            if (matched) return i;
+        }
+        return -1;
+    }""", expected_label)
+    if idx is not None and idx >= 0:
+        return frame.locator('.timeDropdown').nth(idx)
+    return None
+
+
 def _copy_visit_times(page, fields):
-    """Use the time picker's native selection or valid-input handler."""
+    """Use the time picker's native selection or valid-input handler for blank target times."""
     updated = 0
     found = set()
     for frame in page.frames:
@@ -1635,21 +1899,22 @@ def _copy_visit_times(page, fields):
             value = (fields.get(name) or {}).get("value")
             if not value:
                 continue
-            picker = frame.locator(
-                f'[time-picker][output-model*="timeObj"][output-model*="{name}"]:visible'
-            ).first
-            if not picker.count():
+            picker = _find_visit_time_picker(frame, name)
+            if picker is None:
                 continue
             found.add(name)
-            field = picker.locator('input[ng-model="outputModel.label"]').first
-            if field.input_value().strip() not in ("", "(Unspecified)", "(Select)"):
+            field = picker.locator('input[ng-model="outputModel.label"], input:visible').first
+            current = field.input_value().strip()
+            if current.lower() not in ("", "(unspecified)", "(select)"):
+                print(f"--> [Visit Time] Preserving existing {name}.")
                 continue
             label = _canonical_visit_time(value)
+            # Click first so lazy/ng-if dropdown options mount before lookup.
+            field.click()
             option = picker.locator('li.list-of-options a').filter(
                 has_text=re.compile(r'^\s*0?' + re.escape(label) + r'\s*$', re.I)
             ).first
-            if option.count():
-                field.click()
+            if option.count() and option.is_visible():
                 option.click()
             else:
                 # The directive's on-valid-input handler supports times between options.
@@ -1665,6 +1930,7 @@ def _copy_visit_times(page, fields):
                 accepted = None
             if not valid or accepted != label:
                 raise RuntimeError(f"Devero did not accept {name}; stopping before Save.")
+            print(f"--> [Visit Time] Copied {name} = '{label}'.")
             updated += 1
     for name in ("TimeIn", "TimeOut"):
         if (fields.get(name) or {}).get("value") and name not in found:
@@ -1706,10 +1972,45 @@ def _fill_pedal_pulses(page):
     return updated
 
 
-def inject_all_pages_target(page, extracted_fields, *, skip_if_temperature=True):
+def _set_lbm_visit_date(page, visit_date):
+    """Replace copied/existing LBM with the requested target visit date."""
+    updated = 0
+    for frame in page.frames:
+        field = frame.locator(
+            'input[name="lbd_LastBm_Chk"]:visible, '
+            'cmwf-date[id="lbd_LastBm_Chk"] input:visible, '
+            'input[name="gi_LastBm_Txt"]:visible'
+        ).first
+        if not field.count():
+            continue
+        value = visit_date.strftime("%Y-%m-%d" if field.get_attribute("type") == "date" else "%m/%d/%Y")
+        field.fill(value)
+        field.press("Tab")
+        frame.wait_for_function("""({field, value}) => {
+            const model = window.angular && angular.element(field).controller('ngModel');
+            return field.value === value && (!model ||
+                (model.$valid !== false && model.$viewValue === value));
+        }""", arg={"field": field.element_handle(), "value": value}, timeout=5000)
+        updated += 1
+    return updated
+
+
+def inject_all_pages_target(
+    page,
+    extracted_fields,
+    *,
+    skip_if_temperature=True,
+    target_date=None,
+    billing_code=TARGET_BILLING_CODE_LABEL,
+):
     """Copy all target pages; return None without writes when temperature is filled."""
     total_updated = 0
     total_skipped = 0
+    visit_date = parse_date_safe(target_date) if target_date is not None else None
+    if target_date is not None and visit_date is None:
+        raise RuntimeError("Target visit date is invalid; stopping before copying or Save.")
+    lbm_updated = 0
+    linked_state = None
     page_num = 1
     narrative_names = (
         "int_IntervEducation_Txt", "int_ResponseInterv_Txt", "osn_OngoingSkilledNeed_Txt"
@@ -1738,19 +2039,33 @@ def inject_all_pages_target(page, extracted_fields, *, skip_if_temperature=True)
                     return None
         print(f"--> Injecting Target Note Page {page_num}...")
         if page_num == 1:
+            if billing_code:
+                total_updated += _set_billing_code(page, target_label=billing_code)
             total_updated += _copy_visit_times(page, extracted_fields)
         if page_num == 2:
             total_updated += _fill_pedal_pulses(page)
         stats = page.evaluate(JS_INJECT_FIELDS, extracted_fields)
+        if visit_date is not None:
+            changed = _set_lbm_visit_date(page, visit_date)
+            lbm_updated += changed
+            total_updated += changed
         up = stats.get('updated', 0) if stats else 0
         sk = stats.get('skipped', 0) if stats else 0
         total_updated += up
         total_skipped += sk
         print(f"    [Page {page_num}] Result: {up} updated, {sk} preserved.")
 
-        # If on page 2 or higher, populate composite linked sections (Eligibility, Interventions, Goals)
-        if page_num >= 2:
-            inject_composite_linked_forms(page)
+        # Populate composite/integrated linked sections (Eligibility, Discharge Planning,
+        # Interventions, Goals, Mental Status, Medications, etc.) on page 2+ or any page
+        # when structured source linked fields were extracted.
+        if page_num >= 2 or (
+            len(inspect.signature(inject_composite_linked_forms).parameters) >= 2
+            and _has_source_linked_fields(extracted_fields)
+        ):
+            linked_state = (
+                _invoke_composite_linked_forms(page, extracted_fields, linked_state)
+                or linked_state
+            )
 
         try:
             clicked_next = go_to_next_page(page, page_num)
@@ -1768,7 +2083,14 @@ def inject_all_pages_target(page, extracted_fields, *, skip_if_temperature=True)
         if go_to_next_page(page, 1):
             page.wait_for_timeout(3000)
             total_updated += _fill_pedal_pulses(page)
-            inject_composite_linked_forms(page)
+            if visit_date is not None:
+                changed = _set_lbm_visit_date(page, visit_date)
+                lbm_updated += changed
+                total_updated += changed
+            linked_state = (
+                _invoke_composite_linked_forms(page, extracted_fields, linked_state)
+                or linked_state
+            )
 
     # A populated source narrative must be present on the target before Save.
     if expected:
@@ -1786,6 +2108,16 @@ def inject_all_pages_target(page, extracted_fields, *, skip_if_temperature=True)
             raise RuntimeError(f"Target narrative fields still blank before Save: {', '.join(missing)}")
 
     # Save errors must stop the run before cleanup can discard unsaved fields.
+    if billing_code:
+        total_updated += _set_billing_code(
+            page, target_label=billing_code, require_present=False
+        )
+    if visit_date is not None:
+        changed = _set_lbm_visit_date(page, visit_date)
+        lbm_updated += changed
+        total_updated += changed
+    if visit_date is not None and not lbm_updated:
+        raise RuntimeError("Target LBM control was not found; stopping before Save.")
     _save_target_note(page)
 
     return total_updated, total_skipped
@@ -2012,7 +2344,7 @@ def main():
 
             if not source_page:
                 print(f"\n==================================================")
-                print(f"[ERROR Task #{idx}/{total_tasks}]: SOURCE NOTE DOES NOT EXIST!")
+                print(f"[ERROR Task #{idx}/{total_tasks}]: SOURCE NOTE LOOKUP FAILED!")
                 print(f"   Patient:     '{patient}'")
                 if source_doc_type:
                     print(f"   Source Doc:  '{source_doc_type}'")
@@ -2087,7 +2419,8 @@ def main():
 
             print("--> Checking loaded Target Note before copying blank fields...")
             result = inject_all_pages_target(target_page, extracted_fields,
-                                             skip_if_temperature=args.skip_if_temperature)
+                                             skip_if_temperature=args.skip_if_temperature,
+                                             target_date=target_date)
 
             # Close Source Note tab (Completed / Sent To Office doc) and any leftover tabs before proceeding
             if source_page and source_page != main_page:

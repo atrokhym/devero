@@ -308,6 +308,37 @@ def test_summary_explicit_rewrite_does_not_require_review_item():
     assert package["verified_current_context"]["structured_fields"]
 
 
+def test_summary_draft_accepts_captured_blank_and_hashes_it():
+    from writer.oasis_summary import text_sha256
+
+    audit = complete_summary_audit()
+    audit["target_pages"][0]["main"]["fields"][0].update(val="", tag="textarea", vis=True)
+    package = prepare_package(audit, "audit.json")
+    assert package["current_summary"] == ""
+    assert package["baseline_summary"]
+    assert package["integrity"]["expected_current_summary_sha256"] == text_sha256("")
+    assert package["integrity"]["expected_current_summary_sha256"] != text_sha256("New summary")
+
+
+@pytest.mark.parametrize("missing", ["control", "visible", "baseline", "ready", "current-evidence"])
+def test_blank_summary_draft_still_requires_captured_evidence(missing):
+    audit = complete_summary_audit()
+    target = audit["target_pages"][0]
+    target["main"]["fields"][0].update(val="", tag="textarea", vis=True)
+    if missing == "control":
+        target["main"]["fields"].pop(0)
+    elif missing == "visible":
+        target["main"]["fields"][0]["vis"] = False
+    elif missing == "baseline":
+        audit["source_pages"][0]["main"]["fields"][0]["val"] = ""
+    elif missing == "ready":
+        target["extraction"]["ready"] = False
+    else:
+        target["main"]["fields"].pop()
+    with pytest.raises(ValueError):
+        prepare_package(audit, "audit.json")
+
+
 @pytest.mark.parametrize("missing", ["stable-extraction", "current-evidence", "baseline", "run-id", "oasis-document"])
 def test_summary_no_review_item_still_requires_valid_evidence(missing):
     audit = complete_summary_audit()

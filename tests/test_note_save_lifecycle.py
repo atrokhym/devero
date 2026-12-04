@@ -94,6 +94,7 @@ def test_injection_propagates_save_failure_before_returning_counts(monkeypatch):
     page.evaluate.return_value = {"updated": 1, "skipped": 0}
     monkeypatch.setattr(copier, "wait_for_form_inputs", lambda *args, **kwargs: 200)
     monkeypatch.setattr(copier, "wait_for_page_extraction_ready", lambda *args, **kwargs: {"ready": True})
+    monkeypatch.setattr(copier, "_set_billing_code", lambda *args, **kwargs: 0)
     monkeypatch.setattr(copier, "go_to_next_page", lambda *args: False)
     monkeypatch.setattr(copier, "_save_target_note", Mock(side_effect=RuntimeError("Save failed")))
     with pytest.raises(RuntimeError, match="Save failed"):

@@ -134,6 +134,25 @@ def test_recert_flags_missing_assessment_summary_and_m1021():
     assert any("M1021" in item.get("field", "") for item in findings["do_now_items"])
 
 
+@pytest.mark.parametrize("visible,ready", [(True, True), (False, True), (True, False)])
+def test_blank_summary_requires_clinician_input_only_when_captured(visible, ready):
+    pages = [{
+        "page_num": 6,
+        "extraction": {"ready": ready},
+        "main": {"fields": [{
+            "name": "sum_AssessmentSum_Txt", "tag": "textarea", "vis": visible, "val": "",
+        }], "narratives": []},
+    }]
+    findings = audit_universal_document(pages, [], {"doc_type": "OASIS-E2 Nurse Recert"})
+    summary_errors = [item for item in findings["verification_error_items"]
+                      if item.get("field") == "sum_AssessmentSum_Txt"]
+    summary_decisions = [item for item in findings["clinical_decision_items"]
+                         if item.get("field") == "sum_AssessmentSum_Txt"]
+    assert bool(summary_errors) == (not visible)
+    assert bool(summary_decisions) == visible
+    assert (findings["pass_fail_status"] == "ERROR / INCOMPLETE") == (not visible or not ready)
+
+
 def test_missing_last_bm_is_reported_for_nursing_and_oasis():
     for doc_type in ("Skilled Nurse Visit Note", "OASIS-E2 Nurse Start of Care"):
         for value in ("", "Clear", "09/10/2026"):

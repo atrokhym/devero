@@ -630,7 +630,22 @@ def audit_universal_document(target_pages: List[Dict], source_pages: List[Dict],
             sum_txt_tgt = tgt_fields.get("sum_AssessmentSum_Txt", {}).get("val", "")
             sum_txt_src = src_fields.get("sum_AssessmentSum_Txt", {}).get("val", "")
 
-            if not sum_txt_tgt:
+            summary_captured = any(
+                (f.get("name") == "sum_AssessmentSum_Txt" or f.get("id") == "sum_AssessmentSum_Txt")
+                and f.get("tag") == "textarea" and f.get("vis")
+                for p in target_pages
+                for f in p.get("main", {}).get("fields", [])
+            )
+            if not sum_txt_tgt and summary_captured:
+                issues_count += 1
+                findings["clinical_decision_items"].append({
+                    "section": f"Page {sum_page_num}: Clinical Assessment Summary",
+                    "field": "sum_AssessmentSum_Txt",
+                    "current": "Field is empty",
+                    "fix": "Complete the assessment summary using current clinician-approved findings.",
+                    "fix_type": "update for this timepoint"
+                })
+            elif not sum_txt_tgt:
                 baseline_detail = " while the baseline summary was present" if sum_txt_src else ""
                 findings["verification_error_items"].append({
                     "section": f"Page {sum_page_num}: Clinical Assessment Summary Extraction",

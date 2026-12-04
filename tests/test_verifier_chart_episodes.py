@@ -4,6 +4,7 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 import devero_copier_oasis as copier
+import devero_copier_note as note_copier
 from devero_form_opening import iter_chart_episodes
 from verifier import verify_oasis as verifier
 
@@ -65,6 +66,29 @@ def test_episode_iterator_opens_headers_and_nested_notes_once(monkeypatch):
             visited.append(index)
             assert page.locator('.episode').nth(index).locator('a').is_visible()
         assert visited == [0, 1, 2]
+        assert page.evaluate('window.clicks') == [0, 1, 1]
+        assert page.evaluate('window.noteClicks') == [1, 1, 1]
+        browser.close()
+
+
+@pytest.mark.parametrize("is_target,found", [(False, True), (True, False)])
+def test_note_copier_searches_nested_notes_with_other_caregiver(monkeypatch, is_target, found):
+    monkeypatch.setattr(note_copier, "select_patient_and_go_to_chart", lambda *args: None)
+    monkeypatch.setattr(note_copier, "wait_for_opened_form_tab", lambda context, page, *args: page)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(CHART_HTML)
+        page.evaluate('window.pending = true')
+        wait = page.wait_for_timeout
+        monkeypatch.setattr(page, "wait_for_timeout", lambda milliseconds: wait(80))
+        opened = note_copier.open_note_by_ui_click(
+            page.context, page, "https://example.devero.com",
+            doc_type="Skilled Nurse Visit Note", note_date="09/10/2026",
+            caregiver="Other Nurse", is_target=is_target,
+        )
+        assert opened is (page if found else None)
+        assert page.evaluate('window.selected') == (2 if found else None)
         assert page.evaluate('window.clicks') == [0, 1, 1]
         assert page.evaluate('window.noteClicks') == [1, 1, 1]
         browser.close()

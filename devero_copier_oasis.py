@@ -309,8 +309,9 @@ JS_EXTRACT_FIELDS = """
                     'otherinterventionsgoalsrequest',
                     'combinedinterventionsgoalsrequest'
                 ].includes(requestId);
+                const isSubsystemProblemsRequest = /summary_?of_?problems_?request$/i.test(actionId);
                 if (isInterventionsGoalsRequest ||
-                    (/intervention/.test(identity) && /goal/.test(identity))) {
+                    (!isSubsystemProblemsRequest && /intervention/.test(identity) && /goal/.test(identity))) {
                     section = 'interventions_goals';
                 }
                 if (section) {
@@ -361,6 +362,10 @@ JS_EXTRACT_FIELDS = """
                             node.getAttribute('data-action-output')
                         ].filter(Boolean).join(' ')
                             .replace(/[^a-z0-9]/gi, '').toLowerCase();
+                        if (compactSection === 'interventionsgoals' &&
+                            displayIdentity.includes('combineddescription')) {
+                            return true;
+                        }
                         return compactSection.length >= 4 &&
                             displayIdentity.includes(compactSection);
                     });
@@ -1591,9 +1596,9 @@ _CARE_PLAN_SUBSYSTEM_SECTION_KEYS = (
     "integumentary",
     "painhh",
     "pain",
+    "medicationmanagementhh",
     "medicationmanagement",
     "medication_management",
-    "medications",
     "pttreatmentplan",
     "pt_treatment_plan",
     "interventions",
@@ -1907,7 +1912,20 @@ def _source_composite_sections(extracted_fields):
         if _normalize_item_key(title) in _LINKED_UI_CHROME_KEYS:
             continue
         identity = _normalize_item_key(" ".join((field_key, section, title)))
-        if "intervention" in identity and "goal" in identity:
+        action_id_lower = str(value.get("action_id") or "").lower()
+        is_subsystem_request = (
+            "summary_of_problems_request" in action_id_lower
+            or (
+                section in _CARE_PLAN_SUBSYSTEM_SECTION_KEYS
+                and section not in {
+                    "interventions",
+                    "goals",
+                    "interventions_goals",
+                    "other_interventions_goals",
+                }
+            )
+        )
+        if not is_subsystem_request and "intervention" in identity and "goal" in identity:
             # Older E1 forms commonly store the actual rows under
             # "Other Interventions/Goals" while the sibling
             # "Interventions/Goals" COP is empty. E2 collapses both into one
@@ -2083,8 +2101,38 @@ def _normalize_open_linked_form_modal(page):
     }"""))
 
 
+def _wait_for_linked_form_modal(page, timeout_ms=5000, poll_ms=250):
+    """Poll until Devero's Care Plan modal finishes rendering and normalizing."""
+    deadline = time.monotonic() + max(0.25, float(timeout_ms) / 1000.0)
+    while True:
+        if _normalize_open_linked_form_modal(page):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        page.wait_for_timeout(poll_ms)
+
+
+def _open_linked_form_modal_title(page):
+    """Return the visible heading text of the active linked-form modal, if any."""
+    try:
+        return (page.evaluate("""() => {
+            const visible = el => !!el && (el.offsetWidth > 0 || el.offsetHeight > 0 ||
+                (el.getClientRects && el.getClientRects().length > 0));
+            const modal = Array.from(document.querySelectorAll(
+                '#formFramePopup, .popup-modal.in, .modal.in, [role="dialog"]'
+            )).find(node => visible(node) && node.id !== 'insertToTemplatePopup');
+            if (!modal) return '';
+            const heading = modal.querySelector('h1, h2, h3, h4, .modal-title, .popup-title');
+            return (heading ? (heading.innerText || heading.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+        }""") or "").strip()
+    except Exception:
+        return ""
+
+
 def _click_integrated_action(page, entry, source):
     """Physically click a Stencil integrated action and confirm its dialog opened."""
+    if _linked_form_modal_is_open(page):
+        _cancel_open_composite(page)
     action_id = entry.get("actionId") or source.get("action_id")
     frame_index = int(entry.get("frameIndex") or 0)
     try:
@@ -2112,8 +2160,7 @@ def _click_integrated_action(page, entry, source):
                 box["x"] + box["width"] / 2,
                 box["y"] + box["height"] / 2,
             )
-            page.wait_for_timeout(750)
-            if _normalize_open_linked_form_modal(page):
+            if _wait_for_linked_form_modal(page, timeout_ms=2000, poll_ms=250):
                 return True
         return False
     except Exception as exc:
@@ -2963,7 +3010,7 @@ def _cancel_template_surface(page):
     return False
 
 
-def _select_visible_template_matches(page, source_value, items=None):
+def _select_visible_template_matches(page, source_value, items=None, section=None):
     """Select source-matching choices in the one currently open group."""
     phrases = _split_composite_items(source_value, items)
     checkboxes = page.locator(
@@ -2989,8 +3036,14 @@ def _select_visible_template_matches(page, source_value, items=None):
                 continue
             if "selectall" in (checkbox.get_attribute("ng-model") or "").lower():
                 continue
-            candidates += 1
             raw = checkbox.evaluate("""cb => {
+                // ui-grid duplicates row checkboxes in a pinned left column
+                // with no text and a body column carrying the actual row text.
+                const grid = cb.closest('.ui-grid');
+                if (grid && cb.closest('.ui-grid-render-container-left') &&
+                    grid.querySelector('.ui-grid-render-container-body input[ng-model="row.isSelected"], .ui-grid-render-container-body input[type="checkbox"]')) {
+                    return '';
+                }
                 const label = cb.closest('label');
                 if (label) return label.innerText || label.textContent || '';
                 const row = cb.closest(
@@ -3015,17 +3068,22 @@ def _select_visible_template_matches(page, source_value, items=None):
                 }
                 return text;
             }""")
+            if not str(raw or "").strip():
+                continue
+            candidates += 1
             # Target rows may show a target-date value that is intentionally
             # different from the completed source note's effective date.
             comparable = _DATE_BOUNDARY_RE.sub(" ", raw or "")
             comparable = re.sub(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", " ", comparable)
+            comparable = re.sub(r"\b(?:delete|remove|edit)\b", " ", comparable, flags=re.I)
             comparable = re.sub(r"\s+", " ", comparable).strip()
             if not comparable or not _row_matches_source(
-                comparable, source_value, phrases
+                comparable, source_value, phrases, section=section
             ):
                 continue
 
             if not checkbox.is_checked():
+                checkbox.scroll_into_view_if_needed()
                 checkbox.click(no_wait_after=True)
                 page.wait_for_timeout(150)
             if not checkbox.is_checked():
@@ -3042,8 +3100,13 @@ def _select_visible_template_matches(page, source_value, items=None):
     return {"candidates": candidates, "selected": selected}
 
 
-def _expand_template_groups(page, on_group_open=None):
+def _expand_template_groups(page, on_group_open=None, skip_labels=None):
     """Open accordion groups, processing each before opening the next one."""
+    skip_labels_norm = {
+        str(item or "").strip().lower()
+        for item in (skip_labels or ())
+        if str(item or "").strip()
+    }
     surfaces = page.locator(
         '#insertToTemplatePopup, #templateView, [id*="templateView"], '
         '[ng-if*="showTemplatePopup"], #formFramePopup, .popup-modal.in'
@@ -3198,7 +3261,7 @@ def _expand_template_groups(page, on_group_open=None):
                 continue
             label = re.sub(r"\s+", " ", candidate.inner_text() or "").strip()
             if not label or len(label) > 160 or re.search(
-                r"insert|cancel|close|related\s*category|select\s+(?:all|active|a category|options?|option\(s\)|category)",
+                r"insert|cancel|close|related\s*category|add\s+new|batch\s+update|medication\s+profile|^(?:update|delete|remove)$|select\s+(?:all|active|a category|options?|option\(s\)|category)",
                 label,
                 re.I,
             ):
@@ -3213,7 +3276,7 @@ def _expand_template_groups(page, on_group_open=None):
                 continue
 
             key = label.lower()
-            if key in clicked_labels:
+            if key in clicked_labels or key in skip_labels_norm:
                 continue
             is_closed = candidate.evaluate("""node => {
                 if (node.getAttribute('aria-expanded') === 'false') return true;
@@ -3280,8 +3343,9 @@ def _expand_template_groups(page, on_group_open=None):
                 not label
                 or len(label) > 160
                 or key in clicked_labels
+                or key in skip_labels_norm
                 or re.search(
-                    r"insert|cancel|close|related\s*category|select\s+(?:all|active|a category|options?|option\(s\)|category)",
+                    r"insert|cancel|close|related\s*category|add\s+new|batch\s+update|medication\s+profile|^(?:update|delete|remove)$|select\s+(?:all|active|a category|options?|option\(s\)|category)",
                     label,
                     re.I,
                 )
@@ -3405,7 +3469,7 @@ def _main_modal_data_rows(page):
     }""") or []
 
 
-def _row_matches_source(row_text, source_value, phrases):
+def _row_matches_source(row_text, source_value, phrases, section=None):
     row_n = _normalize_item_key(row_text)
     if len(row_n) < 3:
         return False
@@ -3426,6 +3490,16 @@ def _row_matches_source(row_text, source_value, phrases):
                 re.sub(r"_*\d+(?:\.\d+)?_*|_+", " ", str(phrase))
             )
             if len(row_template) >= 12 and row_template == phrase_template:
+                return True
+    if str(section or "").strip().lower() == "medications":
+        # Medications modals prepend Start Date/Code and include Drug Class
+        # between Frequency and Indication, whereas source COP lines omit Class
+        # and place Code (New/Existing/Change) at the end.
+        med_status_tokens = {"new", "existing", "change", "active", "discontinued"}
+        row_tokens = set(row_n.split()) - med_status_tokens
+        for phrase in phrases or []:
+            phrase_tokens = set(_normalize_item_key(phrase).split()) - med_status_tokens
+            if len(phrase_tokens) >= 3 and phrase_tokens.issubset(row_tokens):
                 return True
     return False
 
@@ -3561,6 +3635,9 @@ def _target_linked_section_text(page, entry):
             const compact = String(
                 entry.actionStem || entry.actionId || section
             ).replace(/[^a-z0-9]/gi, '').toLowerCase();
+            const isCombinedInterventionsGoals = section === 'interventions_goals' ||
+                compact === 'interventionsgoals' ||
+                compact === 'combinedinterventionsgoals';
             const displays = Array.from(container.querySelectorAll(
                 'cmwf-text-display, cmwf-cop, [data-linked-display], ' +
                 '[data-action-output]'
@@ -3577,6 +3654,11 @@ def _target_linked_section_text(page, entry):
                     node.getAttribute('data-action-output')
                 ].filter(Boolean).join(' ')
                     .replace(/[^a-z0-9]/gi, '').toLowerCase();
+                if (isCombinedInterventionsGoals &&
+                    (identity.includes('combineddescription') ||
+                     identity.includes('combinedinterventionsgoals'))) {
+                    return true;
+                }
                 return compact.length >= 4 && identity.includes(compact);
             });
             const siblings = Array.from(container.querySelectorAll(
@@ -3727,35 +3809,60 @@ def _click_linked_entry(page, entry, source=None):
     LOGGER.debug(message)
     if entry.get("kind") == "integrated":
         return _click_integrated_action(page, entry, source)
+    if _linked_form_modal_is_open(page):
+        _cancel_open_composite(page)
     frame_index = int(entry.get("frameIndex") or 0)
     try:
         owner = page.frames[frame_index]
     except (IndexError, TypeError):
         owner = page
-    clicked = owner.evaluate("""(entry) => {
-        const candidates = Array.from(document.querySelectorAll(
-            'a.cop-title, a[data-cop-title-go-composite], ' +
-            'button[data-cop-title-go-composite], cmwf-cop .cop-title, cmwf-cop[id]'
-        ));
-        const el = candidates.find(node => {
-            const cop = node.closest('cmwf-cop') ||
-                (node.tagName.toLowerCase() === 'cmwf-cop' ? node : null);
-            const elementId = cop?.id || node.id || '';
-            const dataSection = node.getAttribute('data-section') || '';
-            if (entry.elementId && elementId === entry.elementId) return true;
-            if (entry.dataSection && dataSection === entry.dataSection) return true;
-            return Number(entry.actionIndex || -1) === candidates.indexOf(node);
-        });
-        if (!el) return false;
-        const clickTarget = el.querySelector('a, button, span') || el;
-        clickTarget.scrollIntoView({ block: 'center', inline: 'center' });
-        clickTarget.click();
-        return true;
-    }""", entry)
+    clicked = False
+    element_id = entry.get("elementId") or ""
+    data_section = entry.get("dataSection") or ""
+    pw_selectors = []
+    if element_id:
+        pw_selectors.extend([
+            f'cmwf-cop[id="{element_id}"] a.cop-title',
+            f'cmwf-cop[id="{element_id}"] [data-cop-title-go-composite]',
+            f'cmwf-cop[id="{element_id}"] .cop-title',
+        ])
+    if data_section:
+        pw_selectors.append(f'a.cop-title[data-section="{data_section}"]')
+    for sel in pw_selectors:
+        try:
+            loc = owner.locator(sel).first
+            if loc.count() == 0 or not loc.is_visible():
+                continue
+            loc.scroll_into_view_if_needed()
+            loc.click(no_wait_after=True, timeout=3000)
+            clicked = True
+            break
+        except Exception as exc:
+            LOGGER.debug("Playwright composite title click failed for %s (%s): %s", section, sel, exc)
+    if not clicked:
+        clicked = owner.evaluate("""(entry) => {
+            const candidates = Array.from(document.querySelectorAll(
+                'a.cop-title, a[data-cop-title-go-composite], ' +
+                'button[data-cop-title-go-composite], cmwf-cop .cop-title, cmwf-cop[id]'
+            ));
+            const el = candidates.find(node => {
+                const cop = node.closest('cmwf-cop') ||
+                    (node.tagName.toLowerCase() === 'cmwf-cop' ? node : null);
+                const elementId = cop?.id || node.id || '';
+                const dataSection = node.getAttribute('data-section') || '';
+                if (entry.elementId && elementId === entry.elementId) return true;
+                if (entry.dataSection && dataSection === entry.dataSection) return true;
+                return Number(entry.actionIndex || -1) === candidates.indexOf(node);
+            });
+            if (!el) return false;
+            const clickTarget = el.querySelector('a.cop-title, [data-cop-title-go-composite], .cop-title, a, button, span') || el;
+            clickTarget.scrollIntoView({ block: 'center', inline: 'center' });
+            clickTarget.click();
+            return true;
+        }""", entry)
     if not clicked:
         return False
-    page.wait_for_timeout(750)
-    return _normalize_open_linked_form_modal(page)
+    return _wait_for_linked_form_modal(page, timeout_ms=5000, poll_ms=250)
 
 
 def _visible_template_choice_texts(page):
@@ -3944,15 +4051,16 @@ def inject_composite_linked_forms(page, extracted_fields, linked_state=None):
             .replace(/[^a-z0-9]+/gi, '_')
             .replace(/^_+|_+$/g, '')
             .toLowerCase();
-        const canonicalSection = (raw, title) => {
+        const canonicalSection = (raw, title, rawActionId = '') => {
             const identity = String((raw || '') + ' ' + (title || '')).toLowerCase();
-            const requestId = String(raw || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+            const requestId = String(rawActionId || raw || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+            const isSubsystemProblemsRequest = /summary_?of_?problems_?request$/i.test(String(rawActionId || raw || ''));
             if ([
                 'interventionsgoalsrequest',
                 'otherinterventionsgoalsrequest',
                 'combinedinterventionsgoalsrequest'
             ].includes(requestId) ||
-                (/intervention/.test(identity) && /goal/.test(identity))) {
+                (!isSubsystemProblemsRequest && /intervention/.test(identity) && /goal/.test(identity))) {
                 return 'interventions_goals';
             }
             return actionStem(raw) || actionStem(title);
@@ -4003,7 +4111,7 @@ def inject_composite_linked_forms(page, extracted_fields, linked_state=None):
             if (actionBindingStem === 'update_diagnosis' || cleanKey(title) === 'updatediagnosis') continue;
             const rawSection = actionBindingStem || actionStem(title) ||
                 ('linked_action_' + actionIndex);
-            const section = canonicalSection(rawSection, title);
+            const section = canonicalSection(rawSection, title, actionId);
             const entryKey = 'integrated:' + (actionId || section) + ':' + actionIndex;
             // Clear/Delete/etc. use cmwf-integrated-action too, but do not
             // navigate to a linked clinical form.
@@ -4026,6 +4134,10 @@ def inject_composite_linked_forms(page, extracted_fields, linked_state=None):
                     node.getAttribute('data-action-output')
                 ].filter(Boolean).join(' ')
                     .replace(/[^a-z0-9]/gi, '').toLowerCase();
+                if (compactSection === 'interventionsgoals' &&
+                    displayIdentity.includes('combineddescription')) {
+                    return true;
+                }
                 return compactSection.length >= 4 &&
                     displayIdentity.includes(compactSection);
             });
@@ -4176,37 +4288,96 @@ def inject_composite_linked_forms(page, extracted_fields, linked_state=None):
         )
         print(f"--> Auto-populating discovered linked section: {title} [{section}]...")
         try:
+            if _template_surface_is_open(page):
+                _cancel_template_surface(page)
+            if _linked_form_modal_is_open(page):
+                _cancel_open_composite(page)
             clicked = _click_linked_entry(page, entry, source)
             if not clicked:
                 print(f"    Clicking {title} did not open its linked-form modal; skipping section.")
+                LOGGER.debug("Linked-form modal did not open for %s [%s]", title, section)
+                page.wait_for_timeout(500)
+                if _linked_form_modal_is_open(page):
+                    _cancel_open_composite(page)
                 continue
 
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(1500)
             handle_warning_popups(page)
+            LOGGER.debug(
+                "Opened linked-form modal for %s [%s]: modal_title=%r",
+                title,
+                section,
+                _open_linked_form_modal_title(page),
+            )
 
-            # Expand accordions in initial modal
-            page.evaluate("""() => {
-                const modal = document.querySelector('#formFramePopup') || document.querySelector('.popup-modal.in');
-                if (!modal) return;
-                for (const header of modal.querySelectorAll('.accordion-toggle, [ng-click*="isOpen"], .panel-heading')) {
-                    const body = header.nextElementSibling;
-                    if (header.querySelector('.fa-chevron-right, .fa-angle-right, .fa-caret-right') ||
-                        (body && body.offsetHeight === 0)) {
-                        try { header.click(); } catch (e) {}
-                    }
-                }
-            }""")
-            page.wait_for_timeout(1000)
+            if not _linked_form_modal_is_open(page):
+                print("    Linked-form modal did not open; skipping section.")
+                continue
+
+            # Outer Plan of Care modals (Mental Status, Medications, combined
+            # Interventions/Goals) group existing rows inside mutually exclusive
+            # accordions. Expand each group one by one with trusted clicks and
+            # select source-matching rows immediately while that group is open.
+            outer_group_selection = {
+                "candidates": 0,
+                "selected": 0,
+                "groups": 0,
+                "has_rows": False,
+            }
+            skip_outer_groups = set()
+            if (
+                section == "medications"
+                and "discontinued" not in str(source.get("value") or "").lower()
+            ):
+                skip_outer_groups.add("discontinued")
+
+            def select_outer_group(group_name):
+                outer_group_selection["groups"] += 1
+                if _main_modal_data_rows(page):
+                    outer_group_selection["has_rows"] = True
+                result = _select_visible_template_matches(
+                    page, source["value"], source.get("items"), section=section
+                )
+                outer_group_selection["candidates"] += result.get("candidates", 0)
+                outer_group_selection["selected"] += result.get("selected", 0)
+                print(
+                    f"      Outer group '{group_name}': selected "
+                    f"{result.get('selected', 0)} matching item(s)."
+                )
+
+            _expand_template_groups(
+                page, select_outer_group, skip_labels=skip_outer_groups
+            )
 
             # Use a trusted Playwright click for each matching checkbox. A
             # JavaScript `cb.click()` can look selected without updating the
             # Devero controller and was leaving Vital Signs/Pain uncommitted.
-            selection = {
-                "found": _linked_form_modal_is_open(page),
-                **_select_visible_template_matches(
-                    page, source["value"], source.get("items")
-                ),
-            }
+            if outer_group_selection["groups"] > 0:
+                selection = {
+                    "found": _linked_form_modal_is_open(page),
+                    "candidates": outer_group_selection["candidates"],
+                    "selected": outer_group_selection["selected"],
+                }
+                list_has_rows = outer_group_selection["has_rows"] or bool(
+                    _main_modal_data_rows(page)
+                )
+            else:
+                selection = {
+                    "found": _linked_form_modal_is_open(page),
+                    **_select_visible_template_matches(
+                        page, source["value"], source.get("items"), section=section
+                    ),
+                }
+                list_has_rows = bool(_main_modal_data_rows(page))
+            LOGGER.debug(
+                "Outer linked-form selection for %s [%s]: groups=%d selected=%d/%d list_has_rows=%s",
+                title,
+                section,
+                outer_group_selection["groups"],
+                selection.get("selected", 0),
+                selection.get("candidates", 0),
+                list_has_rows,
+            )
 
             if not selection.get("found"):
                 print("    Linked-form modal did not open; skipping section.")
@@ -4217,7 +4388,6 @@ def inject_composite_linked_forms(page, extracted_fields, linked_state=None):
             # category chooser merely because none of its rows matched.
             # Devero may render a blank placeholder row with a checkbox. Count
             # only rows containing actual display text as an existing list.
-            list_has_rows = bool(_main_modal_data_rows(page))
             template_committed_directly = False
 
             if selection.get("selected", 0) == 0 and not list_has_rows:
@@ -5328,34 +5498,17 @@ def _verify_persisted_linked_sections(page, entries):
     remaining = list(entries or [])
     if not remaining:
         return
-    try:
-        returned_to_first = page.evaluate("""() => {
-            const visible = el => !!el &&
-                (el.offsetWidth > 0 || el.offsetHeight > 0 ||
-                 (el.getClientRects && el.getClientRects().length > 0));
-            const first = Array.from(document.querySelectorAll('a, button')).find(
-                el => visible(el) && (el.innerText || '').trim() === '1'
-            );
-            if (!first) return false;
-            first.click();
-            return true;
-        }""")
-        if returned_to_first:
-            page.wait_for_timeout(2500)
-    except Exception:
-        pass
-    page_num = 1
-    while remaining:
+    from writer.fix_visit_note import _navigate_to_page
+
+    for page_num in sorted({int(entry.get("pageNum") or 1) for entry in remaining}):
+        # Reopened notes can retain the saved page or render their pager late.
+        _navigate_to_page(page, page_num)
         wait_for_form_inputs(page, min_inputs=5)
         for entry in list(remaining):
             if int(entry.get("pageNum") or 1) != page_num:
                 continue
-            if _wait_for_target_linked_section(page, entry, timeout_ms=5000):
+            if _wait_for_target_linked_section(page, entry):
                 remaining.remove(entry)
-        if not remaining or not go_to_next_page(page, page_num):
-            break
-        page_num += 1
-        page.wait_for_timeout(2500)
 
     if remaining:
         names = ", ".join(
@@ -5371,8 +5524,20 @@ def _verify_persisted_linked_sections(page, entries):
         )
 
 
+def _requires_target_lbm(doc_type):
+    """Discharge, Transfer, and Death OASIS forms do not include an LBM control."""
+    text = str(doc_type or "").strip().lower()
+    return not any(token in text for token in ("discharge", "transfer", "death"))
+
+
 def inject_all_pages_target(page, extracted_fields, save_context=None):
     """Iterates through all pages of Target Note, injecting fields across all pages and frames."""
+    from devero_copier_note import _set_lbm_visit_date, parse_date_safe
+
+    visit_date = parse_date_safe((save_context or {}).get("note_date"))
+    if save_context is not None and visit_date is None:
+        raise RuntimeError("Target visit date is invalid; stopping before copying or Save.")
+    lbm_page = None
     total_updated = 0
     total_skipped = 0
     total_visited = 0
@@ -5435,6 +5600,12 @@ def inject_all_pages_target(page, extracted_fields, save_context=None):
         # Synchronize M1021/M1023 Diagnosis Grid from patient chart if present on this page
         sync_oasis_diagnoses(page, page_num)
 
+        if visit_date is not None:
+            changed = _set_lbm_visit_date(page, visit_date)
+            total_updated += changed
+            if changed:
+                lbm_page = page_num
+
         has_next = go_to_next_page(page, page_num)
         if not has_next:
             print(f"--> Reached final page ({page_num}). Injection complete!")
@@ -5462,7 +5633,25 @@ def inject_all_pages_target(page, extracted_fields, save_context=None):
             "Save was blocked because post-save target verification was not configured."
         )
     page.wait_for_timeout(2000)
-    _click_target_save(page, page_num)
+    if lbm_page is None:
+        doc_type = (save_context or {}).get("doc_type")
+        if _requires_target_lbm(doc_type):
+            raise RuntimeError("Target LBM control was not found; stopping before Save.")
+        print(
+            f"--> Target document '{doc_type}' has no LBM control; "
+            f"proceeding to Save on Page {page_num}."
+        )
+        _click_target_save(page, page_num)
+    else:
+        if lbm_page != page_num:
+            from writer.fix_visit_note import _navigate_to_page
+
+            _navigate_to_page(page, lbm_page)
+        changed = _set_lbm_visit_date(page, visit_date)
+        if not changed:
+            raise RuntimeError("Target LBM control was not found; stopping before Save.")
+        total_updated += changed
+        _click_target_save(page, lbm_page)
     verified_page = _reopen_saved_target(page, save_context)
     if wait_for_form_inputs(verified_page, min_inputs=15) == 0:
         raise RuntimeError(

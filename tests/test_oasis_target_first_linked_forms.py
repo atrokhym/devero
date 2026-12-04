@@ -936,20 +936,77 @@ def test_target_save_uses_a_trusted_playwright_click():
 
 
 def test_post_save_verification_rejects_an_empty_linked_section(monkeypatch):
+    from writer import fix_visit_note
+
     class FakePage:
         pass
 
+    monkeypatch.setattr(fix_visit_note, "_navigate_to_page", lambda *_args: None)
     monkeypatch.setattr(copier, "wait_for_form_inputs", lambda *_args, **_kwargs: 1)
     monkeypatch.setattr(
         copier, "_wait_for_target_linked_section", lambda *_args, **_kwargs: ""
     )
-    monkeypatch.setattr(copier, "go_to_next_page", lambda *_args: False)
-
     with pytest.raises(RuntimeError, match="linked content was not persisted"):
         copier._verify_persisted_linked_sections(
             FakePage(),
             [{"pageNum": 1, "title": "Goals/Interventions"}],
         )
+
+
+def test_post_save_verification_waits_for_reopened_page(monkeypatch):
+    from writer import fix_visit_note
+
+    navigate = fix_visit_note._navigate_to_page
+    monkeypatch.setattr(
+        fix_visit_note, "_navigate_to_page",
+        lambda page, number: navigate(page, number, timeout_sec=1),
+    )
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content("""<div id="pager"></div><div id="form"></div>
+            <script>
+              window.clicks = 0;
+              setTimeout(() => {
+                document.querySelector('#pager').innerHTML =
+                  '<button id="five">5</button><button class="active">6</button>';
+                document.querySelector('#five').onclick = () => {
+                  if (++window.clicks === 1) return;
+                  document.querySelector('#pager .active').className = '';
+                  document.querySelector('#five').className = 'active loading';
+                  setTimeout(() => {
+                    document.querySelector('#form').innerHTML =
+                      '<input><input><input><input><input>' +
+                      '<cmwf-cop id="eligibility"><div class="copElement">' +
+                      'Saved eligibility item</div></cmwf-cop>';
+                    document.querySelector('#five').className = 'active';
+                  }, 300);
+                };
+              }, 200);
+            </script>""")
+            copier._verify_persisted_linked_sections(page, [{
+                "pageNum": 5, "kind": "composite", "elementId": "eligibility",
+                "section": "eligibility", "title": "Eligibility",
+            }])
+            assert page.evaluate("window.clicks") == 2
+        finally:
+            browser.close()
+
+
+def test_post_save_verification_reports_navigation_failure(monkeypatch):
+    from writer import fix_visit_note
+
+    def fail_navigation(*_args):
+        raise fix_visit_note.VisitNoteError("Page 5 did not become ready")
+
+    monkeypatch.setattr(fix_visit_note, "_navigate_to_page", fail_navigation)
+    monkeypatch.setattr(
+        copier, "_wait_for_target_linked_section",
+        lambda *_args, **_kwargs: pytest.fail("Read attempted before page was ready"),
+    )
+    with pytest.raises(fix_visit_note.VisitNoteError, match="Page 5 did not become ready"):
+        copier._verify_persisted_linked_sections(object(), [{"pageNum": 5}])
 
 
 def test_template_insert_retries_a_continuation_warning_until_it_closes():
@@ -1101,8 +1158,11 @@ def test_final_save_continues_with_unresolved_linked_source(monkeypatch, capsys)
     monkeypatch.setattr(copier, "_click_target_save", lambda *_args: setattr(page, "save_clicked", True))
     monkeypatch.setattr(copier, "_reopen_saved_target", lambda *_args: page)
     monkeypatch.setattr(copier, "_verify_persisted_linked_sections", lambda *_args: None)
+    monkeypatch.setattr("devero_copier_note._set_lbm_visit_date", lambda *_args: 1)
 
-    _, _, review_sections = copier.inject_all_pages_target(page, {}, save_context={})
+    _, _, review_sections = copier.inject_all_pages_target(
+        page, {}, save_context={"note_date": "10/11/2026"}
+    )
 
     output = capsys.readouterr().out
     assert page.save_clicked
@@ -1173,3 +1233,393 @@ def test_cancel_only_empty_e2_linked_form_is_an_intentional_omission():
     assert state["matched_source_keys"] == set()
     assert state["intentionally_skipped_source_keys"] == state["source_record_keys"]
     assert copier._report_unresolved_linked_sources(state) == set()
+
+
+def test_combined_interventions_goals_extracts_combined_description_and_excludes_medications():
+    source_html = """
+    <html><body>
+      <cmwf-section>
+        <cmwf-cop id="medications">
+          <a class="cop-title" data-section="medications">Update Medications</a>
+          <div class="cop-items">
+            <div class="copElement">Active
+Aspirin (Example) 81 MG Tab(s) Oral 81 mg Daily Existing Start Effective Date: 04/09/2026</div>
+          </div>
+        </cmwf-cop>
+      </cmwf-section>
+      <cmwf-section>
+        <cmwf-integrated-action id="combinedInterventionsGoalsRequest">
+          <span>Interventions/Goals</span>
+        </cmwf-integrated-action>
+        <cmwf-text-display id="combinedInterventionsGoalsLabel">Vital Sign Parameters INTERVENTIONS:</cmwf-text-display>
+        <cmwf-text-display id="combinedDescription">VITAL SIGN PARAMETERS Notify Physician if:
+Blood Pressure; systolic is greater than 160 mm Hg or less than 100 mm Hg Start Effective Date: 04/09/2026</cmwf-text-display>
+        <cmwf-integrated-action id="combinedInterventionsGoalsRowClear"><span>Clear</span></cmwf-integrated-action>
+        <cmwf-text-display id="combinedInterventionsGoalsLabel">Pain GOALS:</cmwf-text-display>
+        <cmwf-text-display id="combinedDescription">PAIN GOALS
+Pain will remain within tolerance by end of certification period. Start Effective Date: 04/09/2026</cmwf-text-display>
+        <cmwf-integrated-action id="combinedInterventionsGoalsRowClear"><span>Clear</span></cmwf-integrated-action>
+      </cmwf-section>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(source_html)
+        extracted = page.evaluate(copier.JS_EXTRACT_FIELDS)
+        target_text = copier._target_linked_section_text(
+            page,
+            {
+                "kind": "integrated",
+                "section": "interventions_goals",
+                "actionId": "combinedInterventionsGoalsRequest",
+                "actionStem": "combined_interventions_goals",
+                "title": "Interventions/Goals",
+                "frameIndex": 0,
+            },
+        )
+        browser.close()
+
+    sections = copier._source_composite_sections(extracted)
+    assert "medications" in sections
+    assert "interventions_goals" in sections
+    ig_items = sections["interventions_goals"]["items"]
+    assert any("systolic is greater than 160" in item for item in ig_items)
+    assert any("Pain will remain within tolerance" in item for item in ig_items)
+    assert all("Aspirin" not in item for item in ig_items)
+    assert "systolic is greater than 160" in target_text
+
+
+def test_outer_modal_accordions_and_ui_grid_medications_populate_without_template():
+    target_html = """
+    <html><head><style>
+      #formFramePopup { display:none; position:fixed; inset:0; background:white; overflow:auto; }
+      #formFramePopup.in { display:block; }
+      .panel-body { display:none; }
+      .panel-body.open { display:block; }
+      .ui-grid { display:flex; }
+    </style></head><body>
+      <cmwf-section>
+        <cmwf-cop id="mental_status">
+          <a class="cop-title" data-section="mental_status" onclick="openMental()">Mental Status</a>
+          <div class="cop-items"></div>
+        </cmwf-cop>
+        <cmwf-cop id="medications">
+          <a class="cop-title" data-section="medications" onclick="openMeds()">Update Medications</a>
+          <div class="cop-items"></div>
+        </cmwf-cop>
+      </cmwf-section>
+      <div id="formFramePopup" class="popup-modal">
+        <div id="modalBody"></div>
+        <button id="tplBtn" onclick="window.templateClicks++">Insert From Template</button>
+        <button data-automation-id="button-insert-to-form" onmousedown="commitActive()">Insert to form</button>
+        <button onclick="closePopup()">Cancel</button>
+      </div>
+      <script>
+        window.templateClicks = 0;
+        window.activeSection = '';
+        window.discontinuedOpened = false;
+        function closePopup() { document.getElementById('formFramePopup').classList.remove('in'); }
+        function togglePanel(event, id, header) {
+          if (!event || event.isTrusted !== true) return;
+          if (id === 'med-disc') window.discontinuedOpened = true;
+          document.querySelectorAll('#modalBody .panel-body').forEach(b => b.classList.remove('open'));
+          document.querySelectorAll('#modalBody .accordion-toggle').forEach(a => a.setAttribute('aria-expanded', 'false'));
+          document.getElementById(id).classList.add('open');
+          header.setAttribute('aria-expanded', 'true');
+        }
+        function openMental() {
+          window.activeSection = 'mental_status';
+          document.getElementById('modalBody').innerHTML = `
+            <div class="panel">
+              <a class="accordion-toggle" aria-expanded="true" onclick="togglePanel(event, 'ms-1', this)">Patient Strengths</a>
+              <div id="ms-1" class="panel-body open">
+                <div class="ui-grid">
+                  <div class="ui-grid-render-container-left">
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected"></div>
+                  </div>
+                  <div class="ui-grid-render-container-body">
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">Unmatched Strength 09/21/2026 Delete</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="panel">
+              <a class="accordion-toggle" aria-expanded="false" onclick="togglePanel(event, 'ms-2', this)">MENTAL/PSYCHOSOCIAL/COGNITIVE STATUS:</a>
+              <div id="ms-2" class="panel-body">
+                <div class="ui-grid">
+                  <div class="ui-grid-render-container-left">
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected"></div>
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected"></div>
+                  </div>
+                  <div class="ui-grid-render-container-body">
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">Anxious 09/21/2026 Delete</div>
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">Forgetful 09/21/2026 Delete</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+          document.getElementById('formFramePopup').classList.add('in');
+        }
+        function openMeds() {
+          window.activeSection = 'medications';
+          document.getElementById('modalBody').innerHTML = `
+            <div class="panel">
+              <a class="accordion-toggle" aria-expanded="true" onclick="togglePanel(event, 'med-act', this)">Active</a>
+              <div id="med-act" class="panel-body open">
+                <div class="ui-grid">
+                  <div class="ui-grid-render-container-left">
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected"></div>
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected"></div>
+                  </div>
+                  <div class="ui-grid-render-container-body">
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">09/21/2026 Existing Aspirin (Example) 81 MG Tab(s) Oral 81 mg Daily Salicylates</div>
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">09/21/2026 New Acetaminophen 500 MG Tab(s) Oral 500 mg PRN Non-Opioid Analgesics pain</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="panel">
+              <a class="accordion-toggle" aria-expanded="false" onclick="togglePanel(event, 'med-disc', this)">Discontinued</a>
+              <div id="med-disc" class="panel-body">
+                <div class="ui-grid">
+                  <div class="ui-grid-render-container-body">
+                    <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">01/01/2026 Existing Aspirin (Example) 81 MG Tab(s) Oral 81 mg Daily Salicylates</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+          document.getElementById('formFramePopup').classList.add('in');
+        }
+        function commitActive() {
+          const picked = Array.from(document.querySelectorAll('#modalBody .ui-grid-render-container-body input:checked'))
+            .map(cb => cb.closest('.ui-grid-row').innerText.trim());
+          const cop = document.getElementById(window.activeSection);
+          if (cop && picked.length) {
+            cop.querySelector('.cop-items').innerHTML = picked.map(t => '<div class="copElement">' + t + '</div>').join('');
+          }
+          closePopup();
+        }
+      </script>
+    </body></html>
+    """
+    source_fields = {
+        "cop_section_mental_status": {
+            "kind": "composite",
+            "section": "mental_status",
+            "title": "Mental Status",
+            "items": ["Anxious", "Forgetful"],
+            "value": "Anxious\nForgetful",
+        },
+        "cop_section_medications": {
+            "kind": "composite",
+            "section": "medications",
+            "title": "Update Medications",
+            "items": [
+                "Active",
+                "Aspirin (Example) 81 MG Tab(s) Oral 81 mg Daily Existing",
+                "Acetaminophen 500 MG Tab(s) Oral 500 mg PRN pain New",
+            ],
+            "value": (
+                "Active\n"
+                "Aspirin (Example) 81 MG Tab(s) Oral 81 mg Daily Existing\n"
+                "Acetaminophen 500 MG Tab(s) Oral 500 mg PRN pain New"
+            ),
+        },
+    }
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(target_html)
+        copier.inject_composite_linked_forms(page, source_fields)
+        result = page.evaluate("""() => ({
+            mental: document.querySelector('#mental_status .cop-items').innerText,
+            meds: document.querySelector('#medications .cop-items').innerText,
+            templateClicks: window.templateClicks,
+            discontinuedOpened: window.discontinuedOpened,
+        })""")
+        browser.close()
+
+    assert "Anxious" in result["mental"]
+    assert "Forgetful" in result["mental"]
+    assert "Aspirin (Example) 81 MG" in result["meds"]
+    assert "Acetaminophen 500 MG" in result["meds"]
+    assert result["templateClicks"] == 0
+    assert result["discontinuedOpened"] is False
+
+
+def test_slow_opening_composite_modal_is_waited_for_and_committed():
+    """A Care Plan modal taking >750ms to load must not be abandoned and bleed into the next section."""
+    target_html = """
+    <html><head><style>
+      #formFramePopup { display:none; position:fixed; inset:0; background:white; }
+      #formFramePopup.in { display:block; }
+    </style></head><body>
+      <cmwf-section>
+        <cmwf-cop id="mental_status">
+          <div>
+            <a href="#" class="cop-title" data-section="mental_status"
+               onclick="event.preventDefault(); openSlowMental(event);">Mental Status</a>
+            <button class="btn btn-clear">Clear</button>
+          </div>
+          <div class="cop-items"></div>
+        </cmwf-cop>
+      </cmwf-section>
+      <div id="formFramePopup" class="popup-modal">
+        <h4>MENTAL STATUS</h4>
+        <table><tbody>
+          <tr class="ui-grid-row">
+            <td><input type="checkbox" ng-model="row.isSelected"></td>
+            <td>Anxious 09/21/2026 Delete</td>
+          </tr>
+        </tbody></table>
+        <button data-automation-id="button-insert-to-form" onmousedown="commitMental()">Insert to form</button>
+        <button onclick="closePopup()">Cancel</button>
+      </div>
+      <script>
+        window.trustedOpen = false;
+        function openSlowMental(event) {
+          if (event && event.isTrusted) window.trustedOpen = true;
+          setTimeout(() => document.getElementById('formFramePopup').classList.add('in'), 1200);
+        }
+        function closePopup() { document.getElementById('formFramePopup').classList.remove('in'); }
+        function commitMental() {
+          const picked = Array.from(document.querySelectorAll('#formFramePopup input:checked'))
+            .map(cb => cb.closest('tr').querySelectorAll('td')[1].innerText.trim());
+          document.querySelector('#mental_status .cop-items').innerHTML =
+            picked.map(t => '<div class="copElement">' + t + '</div>').join('');
+          closePopup();
+        }
+      </script>
+    </body></html>
+    """
+    source_fields = {
+        "cop_section_mental_status": {
+            "kind": "composite",
+            "section": "mental_status",
+            "title": "Mental Status",
+            "items": ["Anxious"],
+            "value": "Anxious",
+        }
+    }
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_content(target_html)
+        copier.inject_composite_linked_forms(page, source_fields)
+        result = page.evaluate("""() => ({
+            mental: document.querySelector('#mental_status .cop-items').innerText,
+            trustedOpen: window.trustedOpen,
+        })""")
+        browser.close()
+
+    assert "Anxious" in result["mental"]
+    assert result["trustedOpen"] is True
+
+
+def test_medication_management_subsystem_keeps_own_section_and_populates_target():
+    """A *_summary_of_problems_request titled 'Medications Interventions / Goals' must not be hijacked into interventions_goals."""
+    source_html = """
+    <html><body>
+      <cmwf-section>
+        <cmwf-integrated-action id="medicationmanagementhh_summary_of_problems_request">
+          <span>Medications Interventions / Goals</span>
+        </cmwf-integrated-action>
+        <cmwf-text-display id="cp_medicationmanagementhh_summary_of_problems">
+          MEDICATION MANAGEMENT INTERVENTIONS
+          Assess: Medication compliance Start Effective Date: 09/05/2026
+          Perform/Instruct Pt/Pcg: Medication management; pill box, calendar, reminders Start Effective Date: 09/05/2026
+          MEDICATION MANAGEMENT GOALS
+          Pt/Pcg will verbalize/demonstrate knowledge of and compliance with medication management by the end of the certification period. Start Effective Date: 09/05/2026 Progress Toward Goal: 20%
+        </cmwf-text-display>
+        <cmwf-integrated-action id="otherInterventionsGoalsRequest">
+          <span>Other Interventions/Goals</span>
+        </cmwf-integrated-action>
+        <cmwf-text-display id="cp_other_interventions_goals">
+          General patient goal Start Effective Date: 09/05/2026
+        </cmwf-text-display>
+      </cmwf-section>
+    </body></html>
+    """
+    target_html = """
+    <html><head><style>
+      #formFramePopup { display:none; position:fixed; inset:0; background:white; }
+      #formFramePopup.in { display:block; }
+      .panel-body { display:none; }
+      .panel-body.open { display:block; }
+    </style></head><body>
+      <cmwf-section>
+        <cmwf-integrated-action id="medicationmanagementhh_summary_of_problems_request">
+          <span>Medications Interventions / Goals</span>
+        </cmwf-integrated-action>
+        <cmwf-text-display id="cp_medicationmanagementhh_summary_of_problems"></cmwf-text-display>
+      </cmwf-section>
+      <div id="formFramePopup" class="popup-modal">
+        <h4>MEDICATIONMANAGEMENTHH</h4>
+        <div class="panel">
+          <a class="accordion-toggle" aria-expanded="true" onclick="toggle(event, 'mm-int', this)">MEDICATION MANAGEMENT INTERVENTIONS</a>
+          <div id="mm-int" class="panel-body open">
+            <div class="ui-grid">
+              <div class="ui-grid-render-container-body">
+                <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">Assess: Medication compliance 09/05/2026 Delete</div>
+                <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">Perform/Instruct Pt/Pcg: Medication management; pill box, calendar, reminders 09/05/2026 Delete</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
+          <a class="accordion-toggle" aria-expanded="false" onclick="toggle(event, 'mm-goals', this)">MEDICATION MANAGEMENT GOALS</a>
+          <div id="mm-goals" class="panel-body">
+            <div class="ui-grid">
+              <div class="ui-grid-render-container-body">
+                <div class="ui-grid-row"><input type="checkbox" ng-model="row.isSelected">Pt/Pcg will verbalize/demonstrate knowledge of and compliance with medication management by the end of the certification period. 09/05/2026 20% Delete</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <button data-automation-id="button-insert-to-form" onmousedown="commitMM()">Insert to form</button>
+        <button onclick="closeMM()">Cancel</button>
+      </div>
+      <script>
+        document.getElementById('medicationmanagementhh_summary_of_problems_request').addEventListener('click', () => {
+          document.getElementById('formFramePopup').classList.add('in');
+        });
+        function closeMM() { document.getElementById('formFramePopup').classList.remove('in'); }
+        function toggle(event, id, header) {
+          if (!event || !event.isTrusted) return;
+          document.querySelectorAll('.panel-body').forEach(b => b.classList.remove('open'));
+          document.querySelectorAll('.accordion-toggle').forEach(a => a.setAttribute('aria-expanded', 'false'));
+          document.getElementById(id).classList.add('open');
+          header.setAttribute('aria-expanded', 'true');
+        }
+        function commitMM() {
+          const picked = Array.from(document.querySelectorAll('#formFramePopup input:checked'))
+            .map(cb => cb.closest('.ui-grid-row').innerText.trim());
+          document.getElementById('cp_medicationmanagementhh_summary_of_problems').innerText = picked.join('\\n');
+          closeMM();
+        }
+      </script>
+    </body></html>
+    """
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        source_page = browser.new_page()
+        source_page.set_content(source_html)
+        extracted = source_page.evaluate(copier.JS_EXTRACT_FIELDS)
+
+        sections = copier._source_composite_sections(extracted)
+        assert "medicationmanagementhh" in sections
+        assert any("Assess: Medication compliance" in i for i in sections["medicationmanagementhh"]["items"])
+        assert any("Assess: Medication compliance" in i for i in sections["interventions_goals"]["items"])
+
+        target_page = browser.new_page()
+        target_page.set_content(target_html)
+        copier.inject_composite_linked_forms(target_page, extracted)
+        committed = target_page.locator("#cp_medicationmanagementhh_summary_of_problems").inner_text()
+        browser.close()
+
+    assert "Assess: Medication compliance" in committed
+    assert "pill box, calendar, reminders" in committed
+    assert "compliance with medication management" in committed

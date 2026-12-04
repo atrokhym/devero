@@ -28,6 +28,7 @@ def test_note_temperature_check_reads_target_value():
 
 def test_narrative_copy_preserves_existing_temperature(monkeypatch):
     monkeypatch.setattr(copier, "_save_target_note", lambda page: None)
+    monkeypatch.setattr(copier, "_set_billing_code", lambda *args, **kwargs: 0)
     monkeypatch.setattr(copier, "wait_for_form_inputs", lambda *args, **kwargs: 200)
     monkeypatch.setattr(copier, "wait_for_page_extraction_ready", lambda *args, **kwargs: {"ready": True})
     monkeypatch.setattr(copier, "go_to_next_page", lambda *args: False)
@@ -65,6 +66,7 @@ def test_narrative_copy_preserves_existing_temperature(monkeypatch):
 
 def test_delayed_page_two_is_loaded_before_injection(monkeypatch):
     monkeypatch.setattr(copier, "_save_target_note", lambda page: None)
+    monkeypatch.setattr(copier, "_set_billing_code", lambda *args, **kwargs: 0)
     monkeypatch.setattr(copier, "_fill_pedal_pulses", lambda page: 0)
     monkeypatch.setattr(copier, "wait_for_form_inputs", lambda *args, **kwargs: 200)
     monkeypatch.setattr(copier, "wait_for_page_extraction_ready", lambda *args, **kwargs: {"ready": True})
@@ -115,6 +117,7 @@ def test_default_skip_waits_for_temperature_in_all_playwright_frames(monkeypatch
 
 def test_initial_form_controls_finish_loading_before_injection(monkeypatch):
     monkeypatch.setattr(copier, "_save_target_note", lambda page: None)
+    monkeypatch.setattr(copier, "_set_billing_code", lambda *args, **kwargs: 0)
     monkeypatch.setattr(copier, "go_to_next_page", lambda *args: False)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)

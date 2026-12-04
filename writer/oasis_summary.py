@@ -247,8 +247,15 @@ def prepare_package(audit: Dict[str, Any], audit_file: str) -> Dict[str, Any]:
 
     if not current_summary and not baseline_summary:
         raise OASISSummaryError("No current or baseline assessment summary was captured.")
-    if category != DOC_TYPE_OASIS_SOC and (not current_summary or not baseline_summary):
-        raise OASISSummaryError("Both current and baseline assessment summaries must be captured.")
+    if not current_summary and not any(
+        (field.get("name") == SUMMARY_FIELD or field.get("id") == SUMMARY_FIELD)
+        and field.get("tag") == "textarea" and field.get("vis")
+        for page in target_pages
+        for field in page.get("main", {}).get("fields", [])
+    ):
+        raise OASISSummaryError("The current assessment summary control was not captured.")
+    if category != DOC_TYPE_OASIS_SOC and not baseline_summary:
+        raise OASISSummaryError("The baseline assessment summary must be captured.")
 
     current_narratives = _dedupe_current_narratives(target_pages)
     field_context = _clinical_field_context(target_pages)
@@ -352,7 +359,7 @@ def prepare_package(audit: Dict[str, Any], audit_file: str) -> Dict[str, Any]:
             "user_or_clinician_facts": "May be added only after explicit clinician review.",
         },
         "integrity": {
-            "expected_current_summary_sha256": text_sha256(current_summary) if current_summary else "",
+            "expected_current_summary_sha256": text_sha256(current_summary),
             "baseline_summary_sha256": text_sha256(baseline_summary) if baseline_summary else "",
         },
         "ai_prompt": prompt,

@@ -41,7 +41,9 @@ class ChartContext:
 
 
 def test_dated_source_prefers_caregiver_then_accepts_other():
-    with patch("devero_copier_note.select_patient_and_go_to_chart"):
+    with patch("devero_copier_note.select_patient_and_go_to_chart"), patch(
+        "devero_copier_note.iter_chart_episodes", side_effect=lambda page: iter([0])
+    ):
         for row_caregiver, expected_attempts in [("Nurse", 1), ("Other", 3)]:
             page = ChartPage(row_caregiver)
             result = open_note_by_ui_click(

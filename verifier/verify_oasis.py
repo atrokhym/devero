@@ -256,6 +256,7 @@ def wait_for_page_extraction_ready(page, page_num: int, timeout_sec=15) -> Dict[
                 pager_active: active,
                 pager_loading: loading,
                 summary_present: summaryControls.length > 0,
+                summary_visible: summaryControls.some(el => visible(el) && el.matches('textarea, input')),
                 summary_length: summaryLength,
                 signature: `${controls.length}:${visibleControls.length}:${valueLength}:${summaryLength}`
             };
@@ -274,14 +275,14 @@ def wait_for_page_extraction_ready(page, page_num: int, timeout_sec=15) -> Dict[
             or last_state.get("summary_length", 0) > 0
         )
         signature = last_state.get("signature")
-        if base_ready and summary_ready and signature == previous_signature:
+        if base_ready and signature == previous_signature:
             stable_samples += 1
-        elif base_ready and summary_ready:
+        elif base_ready:
             stable_samples = 1
         else:
             stable_samples = 0
 
-        if stable_samples >= 3:
+        if stable_samples >= 3 and summary_ready:
             return {
                 "ready": True,
                 "reason": "Page controls and values stabilized before extraction.",
@@ -291,6 +292,13 @@ def wait_for_page_extraction_ready(page, page_num: int, timeout_sec=15) -> Dict[
         previous_signature = signature
         page.wait_for_timeout(500)
 
+    # Give late narratives the full timeout before accepting a captured blank.
+    if stable_samples >= 3 and last_state.get("summary_visible", False):
+        return {
+            "ready": True,
+            "reason": "Page stabilized; visible assessment summary remained blank through the readiness timeout.",
+            **last_state,
+        }
     if last_state.get("summary_present", False) and not last_state.get("summary_length", 0):
         reason = f"Page {page_num} assessment summary remained blank or uncaptured through the readiness timeout."
     else:

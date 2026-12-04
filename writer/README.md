@@ -191,6 +191,8 @@ Drafting and independent model review enforce no specific measurements, dates, d
 
 An explicit `prepare` or `draft` request can rewrite a summary even when the verifier has no Clinical Assessment Summary review item. A complete versioned OASIS audit, captured summary context, and current-period evidence are still required; missing review items alone do not block drafting.
 
+A captured visible blank target summary can also be drafted when the required baseline summary and current-period evidence are present. Apply verifies that the target still matches the audited value, including an empty value.
+
 The narrative uses the supported facts available. Undocumented optional details (such as medication reconciliation, mental status, teaching response, incident outcomes, or therapy service status) are omitted rather than turned into required RN questions. Documented incidents and recommendations retain only their supported meaning. Contradictions that prevent accurate prose, claims needing confirmation, unresolved clinical review flags, or lack of any supported content still block drafting.
 
 Revisions receive the previous draft and reviewer issues so documented teaching and recommendations can be retained. If review still fails after three attempts, the writer stores an unapproved `<draft-path>.blocked.txt` and matching `.review.json` with the remaining issues. It prints both paths and does not auto-approve that text. The RN can review/edit the blocked text against the evidence and explicitly attach it with `approve <package.json> <blocked-text-file> "Reviewer, RN"`; approval validation still applies. For missing visit facts, update the clinical evidence and rerun the verifier before drafting again.
